@@ -61,12 +61,26 @@ interface RegisteredEmailRecord {
   createdAt: string;
 }
 
+interface ServerEnclaveAccount {
+  uid: string;
+  emailHash: string;
+  displayName: string;
+  phoneNumber: string;
+  dateOfBirth: string;
+  passwordSalt: string;
+  passwordHash: string;
+  authProvider: 'password' | 'google';
+  createdAt: string;
+  updatedAt: string;
+}
+
 const DATA_DIR = path.resolve(process.cwd(), '.neoaegis-data');
 const CORPUS_PATH = path.join(DATA_DIR, 'combined_corpus.json');
 const MODEL_PATH = path.join(DATA_DIR, 'collective_model.json');
 const IMAGE_CORPUS_PATH = path.join(DATA_DIR, 'combined_image_corpus.json');
 const IMAGE_MODEL_PATH = path.join(DATA_DIR, 'collective_image_model.json');
 const REGISTERED_EMAILS_PATH = path.join(DATA_DIR, 'registered_emails.json');
+const ENCLAVE_ACCOUNTS_PATH = path.join(DATA_DIR, 'enclave_accounts.json');
 const WORKSPACES_DIR = path.join(DATA_DIR, 'workspaces');
 const SALT_PATH = path.join(DATA_DIR, 'server_salt.json');
 
@@ -136,6 +150,60 @@ function writeRegisteredEmails(records: RegisteredEmailRecord[]): void {
   const tmpPath = `${REGISTERED_EMAILS_PATH}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(records, null, 2), 'utf-8');
   fs.renameSync(tmpPath, REGISTERED_EMAILS_PATH);
+}
+
+function readEnclaveAccounts(): Record<string, ServerEnclaveAccount> {
+  ensureDataDir();
+  try {
+    if (!fs.existsSync(ENCLAVE_ACCOUNTS_PATH)) return {};
+    const raw = fs.readFileSync(ENCLAVE_ACCOUNTS_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeEnclaveAccounts(accounts: Record<string, ServerEnclaveAccount>): void {
+  ensureDataDir();
+  const tmpPath = `${ENCLAVE_ACCOUNTS_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(accounts, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, ENCLAVE_ACCOUNTS_PATH);
+}
+
+function hashPasswordScrypt(password: string, saltHex: string): string {
+  return crypto.scryptSync(password, saltHex, 64).toString('hex');
+}
+
+function verifyPasswordScrypt(password: string, saltHex: string, expectedHashHex: string): boolean {
+  if (!password || !saltHex || !expectedHashHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, saltHex, 64);
+    const expected = Buffer.from(expectedHashHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function computeDeterministicUid(normalizedEmail: string): string {
+  const encoded = Buffer.from(encodeURIComponent(normalizedEmail), 'utf-8')
+    .toString('base64')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 24);
+  return `usr-${encoded || Date.now()}`;
+}
+
+function ensureRegisteredEmailHash(emailHash: string): void {
+  const records = readRegisteredEmails();
+  if (!records.some(r => r.emailHash === emailHash)) {
+    records.push({
+      emailHash,
+      createdAt: new Date().toISOString()
+    });
+    writeRegisteredEmails(records);
+  }
 }
 
 interface UserWorkspacePayload {
@@ -447,7 +515,8 @@ async function startServer() {
     }
     const emailHash = hashNormalizedEmail(email);
     const records = readRegisteredEmails();
-    const registered = records.some(r => r.emailHash === emailHash);
+    const accounts = readEnclaveAccounts();
+    const registered = Boolean(accounts[emailHash]) || records.some(r => r.emailHash === emailHash);
     res.json({ ok: true, registered });
   });
 
@@ -465,7 +534,8 @@ async function startServer() {
     }
     const emailHash = hashNormalizedEmail(email);
     const records = readRegisteredEmails();
-    const exists = records.some(r => r.emailHash === emailHash);
+    const accounts = readEnclaveAccounts();
+    const exists = Boolean(accounts[emailHash]) || records.some(r => r.emailHash === emailHash);
 
     if (exists && mode === 'signup') {
       res.status(409).json({
@@ -476,7 +546,7 @@ async function startServer() {
       return;
     }
 
-    if (!exists) {
+    if (!records.some(r => r.emailHash === emailHash)) {
       records.push({
         emailHash,
         createdAt: new Date().toISOString()
@@ -485,6 +555,210 @@ async function startServer() {
     }
 
     res.json({ ok: true, registered: true });
+  });
+
+  /**
+   * POST /api/auth/signup
+   * Creates a persistent server-side account keyed by emailHash with salted scrypt password hashing.
+   * Rejects duplicate emails with HTTP 409 Conflict.
+   */
+  app.post('/api/auth/signup', (req: Request, res: Response) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const displayName = String(req.body?.displayName || email.split('@')[0] || 'Analyst').trim().slice(0, 128);
+    const phoneNumber = String(req.body?.phoneNumber || '').trim().slice(0, 32);
+    const dateOfBirth = String(req.body?.dateOfBirth || '').trim().slice(0, 16);
+    const requestedUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+
+    const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+    if (!email || !emailRegex.test(email)) {
+      res.status(400).json({ ok: false, error: 'Valid email address is required.' });
+      return;
+    }
+    if (!password || password.length < 6 || password.length > 256) {
+      res.status(400).json({ ok: false, error: 'Password must be between 6 and 256 characters.' });
+      return;
+    }
+
+    const emailHash = hashNormalizedEmail(email);
+    const accounts = readEnclaveAccounts();
+    const registeredRecords = readRegisteredEmails();
+    if (accounts[emailHash] || registeredRecords.some(r => r.emailHash === emailHash)) {
+      res.status(409).json({
+        ok: false,
+        alreadyRegistered: true,
+        error: 'This email is already registered. You cannot create another account with the same email. Please sign in instead.'
+      });
+      return;
+    }
+
+    const uid = /^[a-zA-Z0-9_-]{3,128}$/.test(requestedUid)
+      ? requestedUid
+      : computeDeterministicUid(email);
+    const passwordSalt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashPasswordScrypt(password, passwordSalt);
+    const nowIso = new Date().toISOString();
+
+    accounts[emailHash] = {
+      uid,
+      emailHash,
+      displayName: displayName || 'Analyst',
+      phoneNumber,
+      dateOfBirth,
+      passwordSalt,
+      passwordHash,
+      authProvider: 'password',
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    writeEnclaveAccounts(accounts);
+    ensureRegisteredEmailHash(emailHash);
+
+    res.json({
+      ok: true,
+      user: {
+        uid,
+        email,
+        displayName: accounts[emailHash].displayName,
+        phoneNumber: phoneNumber || null,
+        dateOfBirth: dateOfBirth || null,
+        isCloudSynced: false
+      }
+    });
+  });
+
+  /**
+   * POST /api/auth/login
+   * Verifies email + password against persistent server-side salted scrypt accounts
+   * so registered users can always sign back in across reopens, tabs, or cleared storage.
+   */
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const phoneNumber = String(req.body?.phoneNumber || '').trim().slice(0, 32);
+
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ ok: false, error: 'Valid email address is required.' });
+      return;
+    }
+    if (!password) {
+      res.status(400).json({ ok: false, error: 'Password is required.' });
+      return;
+    }
+
+    const emailHash = hashNormalizedEmail(email);
+    const accounts = readEnclaveAccounts();
+    const record = accounts[emailHash];
+
+    if (!record) {
+      const existsLegacy = readRegisteredEmails().some(r => r.emailHash === emailHash);
+      if (existsLegacy) {
+        res.status(404).json({
+          ok: false,
+          emailKnownLegacy: true,
+          error: 'This email is registered in the legacy index without a server password record. Please sign in from the browser where you registered or use Google Sign-In.'
+        });
+        return;
+      }
+      res.status(404).json({
+        ok: false,
+        notFound: true,
+        error: 'No registered account found for this email. Please switch to "Sign up" to create a new account.'
+      });
+      return;
+    }
+
+    if (record.authProvider === 'google' && !record.passwordHash) {
+      res.status(401).json({
+        ok: false,
+        providerMismatch: true,
+        error: 'This email is linked to Google Sign-In. Please click "Continue with Google" to access your account.'
+      });
+      return;
+    }
+
+    const valid = verifyPasswordScrypt(password, record.passwordSalt, record.passwordHash);
+    if (!valid) {
+      res.status(401).json({
+        ok: false,
+        wrongPassword: true,
+        error: 'Incorrect password for this account. Please verify your credentials.'
+      });
+      return;
+    }
+
+    if (!record.phoneNumber && phoneNumber) {
+      record.phoneNumber = phoneNumber;
+      record.updatedAt = new Date().toISOString();
+      accounts[emailHash] = record;
+      writeEnclaveAccounts(accounts);
+    }
+
+    res.json({
+      ok: true,
+      user: {
+        uid: record.uid,
+        email,
+        displayName: record.displayName,
+        phoneNumber: record.phoneNumber || phoneNumber || null,
+        dateOfBirth: record.dateOfBirth || null,
+        isCloudSynced: false
+      }
+    });
+  });
+
+  /**
+   * POST /api/auth/sync-account
+   * Idempotently syncs Firebase Auth / IndexedDB / legacy local accounts to server-side
+   * salted scrypt storage so accounts always survive browser resets and reopens.
+   */
+  app.post('/api/auth/sync-account', (req: Request, res: Response) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const requestedUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const displayName = String(req.body?.displayName || email.split('@')[0] || 'Analyst').trim().slice(0, 128);
+    const phoneNumber = String(req.body?.phoneNumber || '').trim().slice(0, 32);
+    const dateOfBirth = String(req.body?.dateOfBirth || '').trim().slice(0, 16);
+    const authProvider: 'password' | 'google' = req.body?.authProvider === 'google' ? 'google' : 'password';
+
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ ok: false, error: 'Valid email is required.' });
+      return;
+    }
+
+    const emailHash = hashNormalizedEmail(email);
+    const accounts = readEnclaveAccounts();
+    const existing = accounts[emailHash];
+    const resolvedUid = existing?.uid || (
+      /^[a-zA-Z0-9_-]{3,128}$/.test(requestedUid)
+        ? requestedUid
+        : computeDeterministicUid(email)
+    );
+    const nowIso = new Date().toISOString();
+
+    let passwordSalt = existing?.passwordSalt || '';
+    let passwordHash = existing?.passwordHash || '';
+    if (password && password.length >= 6 && password.length <= 256) {
+      passwordSalt = crypto.randomBytes(16).toString('hex');
+      passwordHash = hashPasswordScrypt(password, passwordSalt);
+    }
+
+    accounts[emailHash] = {
+      uid: resolvedUid,
+      emailHash,
+      displayName: displayName || existing?.displayName || 'Analyst',
+      phoneNumber: phoneNumber || existing?.phoneNumber || '',
+      dateOfBirth: dateOfBirth || existing?.dateOfBirth || '',
+      passwordSalt,
+      passwordHash,
+      authProvider: passwordHash ? 'password' : (existing?.authProvider || authProvider),
+      createdAt: existing?.createdAt || nowIso,
+      updatedAt: nowIso
+    };
+    writeEnclaveAccounts(accounts);
+    ensureRegisteredEmailHash(emailHash);
+
+    res.json({ ok: true, uid: resolvedUid });
   });
 
   /**

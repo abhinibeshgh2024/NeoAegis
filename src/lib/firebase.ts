@@ -221,15 +221,31 @@ export interface EnclaveUser {
 interface StoredEnclaveAccount {
   uid: string;
   email: string;
-  password: string;
+  password?: string; // Legacy field only; always stripped on save/migration
   displayName: string;
   phoneNumber?: string;
   dateOfBirth?: string;
+  authProvider?: 'password' | 'google';
   createdAt: string;
+}
+
+interface IdbEnclaveAccount {
+  email: string;
+  uid: string;
+  displayName: string;
+  phoneNumber: string;
+  dateOfBirth: string;
+  verifierSalt: string;
+  verifierHash: string;
+  authProvider: 'password' | 'google';
+  createdAt: string;
+  updatedAt: string;
 }
 
 const LOCAL_ACCOUNTS_KEY = 'neoaegis_enclave_accounts_v1';
 const LOCAL_ACTIVE_SESSION_KEY = 'neoaegis_enclave_active_user_v1';
+const AUTH_IDB_NAME = 'neoaegis_auth_idb_v1';
+const AUTH_IDB_STORE = 'accounts';
 
 type SessionListener = (user: EnclaveUser | null) => void;
 const sessionListeners = new Set<SessionListener>();
@@ -246,10 +262,138 @@ function getStoredAccounts(): Record<string, StoredEnclaveAccount> {
 
 function saveStoredAccounts(accounts: Record<string, StoredEnclaveAccount>) {
   try {
-    localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(accounts));
+    const sanitized: Record<string, StoredEnclaveAccount> = {};
+    for (const [k, acct] of Object.entries(accounts)) {
+      if (!acct) continue;
+      sanitized[k] = {
+        uid: acct.uid,
+        email: acct.email,
+        displayName: acct.displayName,
+        phoneNumber: acct.phoneNumber || '',
+        dateOfBirth: acct.dateOfBirth || '',
+        authProvider: acct.authProvider || 'password',
+        createdAt: acct.createdAt || new Date().toISOString()
+      };
+    }
+    localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(sanitized));
   } catch {
     // Ignore storage quota errors
   }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function derivePbkdf2Verifier(password: string, saltHex?: string): Promise<{ saltHex: string; hashHex: string } | null> {
+  if (!password || typeof crypto === 'undefined' || !crypto.subtle) return null;
+  try {
+    const enc = new TextEncoder();
+    const resolvedSaltHex = saltHex || bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+    const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: enc.encode(resolvedSaltHex),
+        iterations: 100000,
+        hash: 'SHA-256'
+      },
+      keyMaterial,
+      256
+    );
+    return { saltHex: resolvedSaltHex, hashHex: bytesToHex(new Uint8Array(bits)) };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyPbkdf2Verifier(password: string, saltHex: string, expectedHashHex: string): Promise<boolean> {
+  if (!password || !saltHex || !expectedHashHex) return false;
+  const derived = await derivePbkdf2Verifier(password, saltHex);
+  if (!derived) return false;
+  return constantTimeHexEqual(derived.hashHex, expectedHashHex);
+}
+
+function openAuthIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(AUTH_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const dbInst = req.result;
+        if (!dbInst.objectStoreNames.contains(AUTH_IDB_STORE)) {
+          dbInst.createObjectStore(AUTH_IDB_STORE, { keyPath: 'email' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function getIdbAccountByEmail(normalizedEmail: string): Promise<IdbEnclaveAccount | null> {
+  const idb = await openAuthIdb();
+  if (!idb) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction(AUTH_IDB_STORE, 'readonly');
+      const req = tx.objectStore(AUTH_IDB_STORE).get(normalizedEmail);
+      req.onsuccess = () => resolve((req.result as IdbEnclaveAccount) || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function saveIdbAccount(
+  record: Omit<IdbEnclaveAccount, 'verifierSalt' | 'verifierHash' | 'updatedAt'> & { password?: string }
+): Promise<void> {
+  const idb = await openAuthIdb();
+  if (!idb) return;
+  const existing = await getIdbAccountByEmail(record.email);
+  let verifierSalt = existing?.verifierSalt || '';
+  let verifierHash = existing?.verifierHash || '';
+  if (record.password && record.password.length >= 6) {
+    const derived = await derivePbkdf2Verifier(record.password);
+    if (derived) {
+      verifierSalt = derived.saltHex;
+      verifierHash = derived.hashHex;
+    }
+  }
+  const payload: IdbEnclaveAccount = {
+    email: record.email,
+    uid: existing?.uid || record.uid,
+    displayName: record.displayName || existing?.displayName || 'Analyst',
+    phoneNumber: record.phoneNumber || existing?.phoneNumber || '',
+    dateOfBirth: record.dateOfBirth || existing?.dateOfBirth || '',
+    verifierSalt,
+    verifierHash,
+    authProvider: verifierHash ? 'password' : (existing?.authProvider || record.authProvider),
+    createdAt: existing?.createdAt || record.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = idb.transaction(AUTH_IDB_STORE, 'readwrite');
+      tx.objectStore(AUTH_IDB_STORE).put(payload);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 
 function getLocalActiveSession(): EnclaveUser | null {
@@ -283,6 +427,75 @@ function notifySessionListeners(user: EnclaveUser | null) {
     }
   });
 }
+
+async function syncAccountToBackend(payload: {
+  uid: string;
+  email: string;
+  password?: string;
+  displayName?: string;
+  phoneNumber?: string;
+  dateOfBirth?: string;
+  authProvider?: 'password' | 'google';
+}): Promise<void> {
+  try {
+    await fetch('/api/auth/sync-account', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        email: payload.email.trim().toLowerCase()
+      })
+    });
+  } catch {
+    // Ignore transient backend unavailability
+  }
+}
+
+async function migrateLegacyLocalAccounts(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  const accounts = getStoredAccounts();
+  const entries = Object.entries(accounts);
+  if (entries.length === 0) return;
+
+  let changed = false;
+  for (const [emailKey, acct] of entries) {
+    if (!acct || !emailKey) continue;
+    const legacyPassword = typeof acct.password === 'string' && acct.password !== 'google-oauth-session'
+      ? acct.password
+      : undefined;
+    const provider: 'password' | 'google' =
+      acct.password === 'google-oauth-session' ? 'google' : (acct.authProvider || 'password');
+
+    if (acct.password !== undefined) {
+      changed = true;
+      await saveIdbAccount({
+        email: emailKey.toLowerCase(),
+        uid: acct.uid,
+        displayName: acct.displayName,
+        phoneNumber: acct.phoneNumber || '',
+        dateOfBirth: acct.dateOfBirth || '',
+        authProvider: provider,
+        createdAt: acct.createdAt || new Date().toISOString(),
+        password: legacyPassword
+      });
+      await syncAccountToBackend({
+        uid: acct.uid,
+        email: emailKey.toLowerCase(),
+        password: legacyPassword,
+        displayName: acct.displayName,
+        phoneNumber: acct.phoneNumber || '',
+        dateOfBirth: acct.dateOfBirth || '',
+        authProvider: provider
+      });
+    }
+  }
+
+  if (changed) {
+    saveStoredAccounts(accounts);
+  }
+}
+
+const migrationPromise: Promise<void> = migrateLegacyLocalAccounts().catch(() => undefined);
 
 // Listen to real Firebase Auth state and merge with Local Enclave session
 onAuthStateChanged(auth, (fbUser: FirebaseUser | null) => {
@@ -398,18 +611,19 @@ export async function signUpWithEnclaveEmail(
   phoneNumberInput?: string,
   dateOfBirthInput?: string
 ): Promise<EnclaveUser> {
+  await migrationPromise;
   const normalizedEmail = emailInput.trim().toLowerCase();
   const resolvedName = (displayNameInput?.trim() || normalizedEmail.split('@')[0] || 'Analyst').slice(0, 128);
   const resolvedPhone = (phoneNumberInput?.trim() || '').slice(0, 32);
   const resolvedDob = (dateOfBirthInput?.trim() || '').slice(0, 16);
 
-  // 1. Block duplicate registration immediately if email exists in local account registry
+  // 1. Block duplicate registration immediately if email exists in local or IndexedDB registry
   const accounts = getStoredAccounts();
-  if (accounts[normalizedEmail]) {
+  if (accounts[normalizedEmail] || (await getIdbAccountByEmail(normalizedEmail))) {
     throw new Error(DUPLICATE_EMAIL_ERROR);
   }
 
-  // 2. Block duplicate registration if email exists in global backend registry (across browsers/providers)
+  // 2. Block duplicate registration if email exists in persistent backend registry (across browsers/reopens)
   const existsOnBackend = await checkEmailRegisteredOnBackend(normalizedEmail);
   if (existsOnBackend) {
     throw new Error(DUPLICATE_EMAIL_ERROR);
@@ -428,17 +642,36 @@ export async function signUpWithEnclaveEmail(
       // Ignore profile update failure
     }
 
+    const nowIso = new Date().toISOString();
     accounts[normalizedEmail] = {
+      uid: credential.user.uid,
+      email: normalizedEmail,
+      displayName: resolvedName,
+      phoneNumber: resolvedPhone,
+      dateOfBirth: resolvedDob,
+      authProvider: 'password',
+      createdAt: nowIso
+    };
+    saveStoredAccounts(accounts);
+    await saveIdbAccount({
+      email: normalizedEmail,
+      uid: credential.user.uid,
+      displayName: resolvedName,
+      phoneNumber: resolvedPhone,
+      dateOfBirth: resolvedDob,
+      authProvider: 'password',
+      createdAt: nowIso,
+      password: passwordInput
+    });
+    await syncAccountToBackend({
       uid: credential.user.uid,
       email: normalizedEmail,
       password: passwordInput,
       displayName: resolvedName,
       phoneNumber: resolvedPhone,
       dateOfBirth: resolvedDob,
-      createdAt: new Date().toISOString()
-    };
-    saveStoredAccounts(accounts);
-    await registerEmailLockOnBackend(normalizedEmail, 'sync_existing');
+      authProvider: 'password'
+    });
 
     const userObj: EnclaveUser = {
       uid: credential.user.uid,
@@ -467,25 +700,62 @@ export async function signUpWithEnclaveEmail(
       throw new Error('Password does not meet security requirements.');
     }
 
-    // 4. Local Enclave Fallback ONLY when Firebase Email/Password provider is unavailable/disabled
-    const lockRes = await registerEmailLockOnBackend(normalizedEmail, 'signup');
-    if (lockRes.alreadyRegistered) {
-      throw new Error(DUPLICATE_EMAIL_ERROR);
+    // 4. Persistent Enclave Backend + IndexedDB Fallback when Firebase Email/Password is disabled/unavailable
+    let resolvedUid = deterministicUid;
+    try {
+      const res = await fetch('/api/auth/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uid: deterministicUid,
+          email: normalizedEmail,
+          password: passwordInput,
+          displayName: resolvedName,
+          phoneNumber: resolvedPhone,
+          dateOfBirth: resolvedDob
+        })
+      });
+      const data = await res.json().catch(() => null);
+      if (res.status === 409 || data?.alreadyRegistered) {
+        throw new Error(DUPLICATE_EMAIL_ERROR);
+      }
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to register account.');
+      }
+      if (data?.user?.uid) {
+        resolvedUid = data.user.uid;
+      }
+    } catch (backendErr: any) {
+      if (backendErr?.message === DUPLICATE_EMAIL_ERROR || String(backendErr?.message || '').includes('Password') || String(backendErr?.message || '').includes('email')) {
+        throw backendErr;
+      }
+      // If network error only, still preserve duplicate-lock semantics and store locally in IndexedDB
     }
 
+    const nowIso = new Date().toISOString();
     accounts[normalizedEmail] = {
-      uid: deterministicUid,
+      uid: resolvedUid,
       email: normalizedEmail,
-      password: passwordInput,
       displayName: resolvedName,
       phoneNumber: resolvedPhone,
       dateOfBirth: resolvedDob,
-      createdAt: new Date().toISOString()
+      authProvider: 'password',
+      createdAt: nowIso
     };
     saveStoredAccounts(accounts);
+    await saveIdbAccount({
+      email: normalizedEmail,
+      uid: resolvedUid,
+      displayName: resolvedName,
+      phoneNumber: resolvedPhone,
+      dateOfBirth: resolvedDob,
+      authProvider: 'password',
+      createdAt: nowIso,
+      password: passwordInput
+    });
 
     const localUser: EnclaveUser = {
-      uid: deterministicUid,
+      uid: resolvedUid,
       email: normalizedEmail,
       displayName: resolvedName,
       phoneNumber: resolvedPhone || null,
@@ -503,6 +773,7 @@ export async function signInWithEnclaveEmail(
   passwordInput: string,
   phoneNumberInput?: string
 ): Promise<EnclaveUser> {
+  await migrationPromise;
   const normalizedEmail = emailInput.trim().toLowerCase();
   const resolvedPhone = (phoneNumberInput?.trim() || '').slice(0, 32);
 
@@ -510,21 +781,41 @@ export async function signInWithEnclaveEmail(
   try {
     const credential = await signInWithEmailAndPassword(auth, normalizedEmail, passwordInput);
     const accounts = getStoredAccounts();
-    const resolvedName = credential.user.displayName || normalizedEmail.split('@')[0] || 'Analyst';
-    const finalPhone = resolvedPhone || accounts[normalizedEmail]?.phoneNumber || null;
-    const finalDob = accounts[normalizedEmail]?.dateOfBirth || null;
+    const idbRecord = await getIdbAccountByEmail(normalizedEmail);
+    const resolvedName = credential.user.displayName || idbRecord?.displayName || normalizedEmail.split('@')[0] || 'Analyst';
+    const finalPhone = resolvedPhone || accounts[normalizedEmail]?.phoneNumber || idbRecord?.phoneNumber || null;
+    const finalDob = accounts[normalizedEmail]?.dateOfBirth || idbRecord?.dateOfBirth || null;
+    const createdAt = accounts[normalizedEmail]?.createdAt || idbRecord?.createdAt || new Date().toISOString();
 
     accounts[normalizedEmail] = {
+      uid: credential.user.uid,
+      email: normalizedEmail,
+      displayName: resolvedName,
+      phoneNumber: finalPhone || '',
+      dateOfBirth: finalDob || '',
+      authProvider: 'password',
+      createdAt
+    };
+    saveStoredAccounts(accounts);
+    await saveIdbAccount({
+      email: normalizedEmail,
+      uid: credential.user.uid,
+      displayName: resolvedName,
+      phoneNumber: finalPhone || '',
+      dateOfBirth: finalDob || '',
+      authProvider: 'password',
+      createdAt,
+      password: passwordInput
+    });
+    await syncAccountToBackend({
       uid: credential.user.uid,
       email: normalizedEmail,
       password: passwordInput,
       displayName: resolvedName,
       phoneNumber: finalPhone || '',
       dateOfBirth: finalDob || '',
-      createdAt: accounts[normalizedEmail]?.createdAt || new Date().toISOString()
-    };
-    saveStoredAccounts(accounts);
-    await registerEmailLockOnBackend(normalizedEmail, 'sync_existing');
+      authProvider: 'password'
+    });
 
     const userObj: EnclaveUser = {
       uid: credential.user.uid,
@@ -550,35 +841,132 @@ export async function signInWithEnclaveEmail(
       throw new Error('Too many failed sign-in attempts. Please try again later.');
     }
 
-    // 2. Check Local Enclave Account Registry ONLY if already registered locally (never create duplicate account during Sign In)
-    const accounts = getStoredAccounts();
-    const existing = accounts[normalizedEmail];
+    // 2. Verify against persistent Server-Side Enclave Registry (/api/auth/login)
+    let backendKnownLegacy = false;
+    try {
+      const loginRes = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: normalizedEmail,
+          password: passwordInput,
+          phoneNumber: resolvedPhone
+        })
+      });
+      const loginData = await loginRes.json().catch(() => null);
 
-    if (existing) {
-      if (existing.password !== passwordInput) {
-        throw new Error('Incorrect password for this account. Please verify your credentials.');
-      }
-      const finalPhone = resolvedPhone || existing.phoneNumber || null;
-      if (resolvedPhone) {
-        existing.phoneNumber = resolvedPhone;
+      if (loginRes.ok && loginData?.ok && loginData.user) {
+        const loggedUser: EnclaveUser = {
+          uid: loginData.user.uid,
+          email: loginData.user.email || normalizedEmail,
+          displayName: loginData.user.displayName || normalizedEmail.split('@')[0] || 'Analyst',
+          phoneNumber: loginData.user.phoneNumber || resolvedPhone || null,
+          dateOfBirth: loginData.user.dateOfBirth || null,
+          isCloudSynced: false
+        };
+
+        const accounts = getStoredAccounts();
+        const createdAt = accounts[normalizedEmail]?.createdAt || new Date().toISOString();
+        accounts[normalizedEmail] = {
+          uid: loggedUser.uid,
+          email: normalizedEmail,
+          displayName: loggedUser.displayName || 'Analyst',
+          phoneNumber: loggedUser.phoneNumber || '',
+          dateOfBirth: loggedUser.dateOfBirth || '',
+          authProvider: 'password',
+          createdAt
+        };
         saveStoredAccounts(accounts);
+        await saveIdbAccount({
+          email: normalizedEmail,
+          uid: loggedUser.uid,
+          displayName: loggedUser.displayName || 'Analyst',
+          phoneNumber: loggedUser.phoneNumber || '',
+          dateOfBirth: loggedUser.dateOfBirth || '',
+          authProvider: 'password',
+          createdAt,
+          password: passwordInput
+        });
+
+        setLocalActiveSession(loggedUser);
+        notifySessionListeners(loggedUser);
+        return loggedUser;
       }
-      await registerEmailLockOnBackend(normalizedEmail, 'sync_existing');
-      const localUser: EnclaveUser = {
-        uid: existing.uid,
-        email: existing.email,
-        displayName: existing.displayName,
-        phoneNumber: finalPhone,
-        dateOfBirth: existing.dateOfBirth || null,
-        isCloudSynced: false
-      };
-      setLocalActiveSession(localUser);
-      notifySessionListeners(localUser);
-      return localUser;
+
+      if (loginRes.status === 401) {
+        throw new Error(loginData?.error || 'Incorrect password for this account. Please verify your credentials.');
+      }
+      if (loginData?.emailKnownLegacy) {
+        backendKnownLegacy = true;
+      }
+    } catch (backendErr: any) {
+      if (
+        backendErr?.message &&
+        (backendErr.message.includes('Incorrect password') ||
+          backendErr.message.includes('Google Sign-In'))
+      ) {
+        throw backendErr;
+      }
+      // Fall through to IndexedDB offline/cold-restart recovery below
     }
 
-    const existsOnBackend = await checkEmailRegisteredOnBackend(normalizedEmail);
-    if (existsOnBackend || code === 'auth/invalid-credential') {
+    // 3. Fallback to IndexedDB PBKDF2 Verifier (survives server restarts when browser DB is intact)
+    const idbAccount = await getIdbAccountByEmail(normalizedEmail);
+    if (idbAccount) {
+      if (idbAccount.authProvider === 'google' && !idbAccount.verifierHash) {
+        throw new Error('This email is linked to Google Sign-In. Please click "Continue with Google" to access your account.');
+      }
+      const idbPasswordValid = await verifyPbkdf2Verifier(
+        passwordInput,
+        idbAccount.verifierSalt,
+        idbAccount.verifierHash
+      );
+      if (!idbPasswordValid) {
+        throw new Error('Incorrect password for this account. Please verify your credentials.');
+      }
+
+      const finalPhone = resolvedPhone || idbAccount.phoneNumber || null;
+      const accounts = getStoredAccounts();
+      accounts[normalizedEmail] = {
+        uid: idbAccount.uid,
+        email: normalizedEmail,
+        displayName: idbAccount.displayName,
+        phoneNumber: finalPhone || '',
+        dateOfBirth: idbAccount.dateOfBirth || '',
+        authProvider: 'password',
+        createdAt: idbAccount.createdAt
+      };
+      saveStoredAccounts(accounts);
+
+      // Re-seed server account registry automatically after cold restart
+      await syncAccountToBackend({
+        uid: idbAccount.uid,
+        email: normalizedEmail,
+        password: passwordInput,
+        displayName: idbAccount.displayName,
+        phoneNumber: finalPhone || '',
+        dateOfBirth: idbAccount.dateOfBirth || '',
+        authProvider: 'password'
+      });
+
+      const recoveredUser: EnclaveUser = {
+        uid: idbAccount.uid,
+        email: normalizedEmail,
+        displayName: idbAccount.displayName,
+        phoneNumber: finalPhone,
+        dateOfBirth: idbAccount.dateOfBirth || null,
+        isCloudSynced: false
+      };
+      setLocalActiveSession(recoveredUser);
+      notifySessionListeners(recoveredUser);
+      return recoveredUser;
+    }
+
+    if (backendKnownLegacy) {
+      throw new Error('This email was registered previously without a synced password verifier. Please sign in using Google or your original browser.');
+    }
+
+    if (code === 'auth/invalid-credential') {
       throw new Error('Invalid email or password for this registered account. Please verify your credentials.');
     }
 
@@ -587,6 +975,7 @@ export async function signInWithEnclaveEmail(
 }
 
 export async function signInWithEnclaveGoogle(phoneNumberInput?: string): Promise<EnclaveUser> {
+  await migrationPromise;
   const resolvedPhone = (phoneNumberInput?.trim() || '').slice(0, 32) || null;
   try {
     googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -594,29 +983,52 @@ export async function signInWithEnclaveGoogle(phoneNumberInput?: string): Promis
     const resolvedName = result.user.displayName || result.user.email?.split('@')[0] || 'Aegis Analyst';
     const accounts = getStoredAccounts();
     const emailKey = (result.user.email || '').toLowerCase();
-    const storedDob = emailKey ? accounts[emailKey]?.dateOfBirth || null : null;
+    const idbRecord = emailKey ? await getIdbAccountByEmail(emailKey) : null;
+    const storedDob = (emailKey ? accounts[emailKey]?.dateOfBirth : null) || idbRecord?.dateOfBirth || null;
 
     const userObj: EnclaveUser = {
       uid: result.user.uid,
       email: result.user.email || 'analyst@neoaegis.local',
       displayName: resolvedName,
-      phoneNumber: resolvedPhone || result.user.phoneNumber || (emailKey ? accounts[emailKey]?.phoneNumber : null) || null,
+      phoneNumber:
+        resolvedPhone ||
+        result.user.phoneNumber ||
+        (emailKey ? accounts[emailKey]?.phoneNumber : null) ||
+        idbRecord?.phoneNumber ||
+        null,
       dateOfBirth: storedDob,
       isCloudSynced: true
     };
 
     if (emailKey) {
+      const createdAt = accounts[emailKey]?.createdAt || idbRecord?.createdAt || new Date().toISOString();
       accounts[emailKey] = {
         uid: userObj.uid,
         email: emailKey,
-        password: accounts[emailKey]?.password || 'google-oauth-session',
         displayName: userObj.displayName || 'Google User',
         phoneNumber: userObj.phoneNumber || '',
         dateOfBirth: userObj.dateOfBirth || '',
-        createdAt: accounts[emailKey]?.createdAt || new Date().toISOString()
+        authProvider: 'google',
+        createdAt
       };
       saveStoredAccounts(accounts);
-      await registerEmailLockOnBackend(emailKey, 'sync_existing');
+      await saveIdbAccount({
+        email: emailKey,
+        uid: userObj.uid,
+        displayName: userObj.displayName || 'Google User',
+        phoneNumber: userObj.phoneNumber || '',
+        dateOfBirth: userObj.dateOfBirth || '',
+        authProvider: 'google',
+        createdAt
+      });
+      await syncAccountToBackend({
+        uid: userObj.uid,
+        email: emailKey,
+        displayName: userObj.displayName || 'Google User',
+        phoneNumber: userObj.phoneNumber || '',
+        dateOfBirth: userObj.dateOfBirth || '',
+        authProvider: 'google'
+      });
     }
 
     setLocalActiveSession(userObj);

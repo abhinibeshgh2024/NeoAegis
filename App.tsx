@@ -363,7 +363,7 @@ export default function App() {
         setCurrentTab('dashboard');
         syncUserIsolatedVault(u.uid);
       } else {
-        // Strict isolation: clear all user data, mounted tabs, and active model immediately on sign-out
+        // Strict isolation: clear all user data, mounted tabs, auth inputs, and active model immediately on sign-out
         setActiveMlUserUid(null);
         setWorkingDurationUid(null);
         setActiveModel(null);
@@ -376,6 +376,12 @@ export default function App() {
         setIncomingEmailSamples([]);
         setIncomingImageSamples([]);
         setVaultSyncTick(0);
+        setHeaderEmail('');
+        setHeaderPhone('');
+        setHeaderDob('');
+        setHeaderPassword('');
+        setHeaderDisplayName('');
+        setHeaderAuthError('');
         setVisitedTabs(new Set(['dashboard']));
         setCurrentTab('dashboard');
       }
@@ -535,6 +541,12 @@ export default function App() {
 
   const handleHeaderLogout = async () => {
     await signOutEnclaveSession();
+    setHeaderEmail('');
+    setHeaderPhone('');
+    setHeaderDob('');
+    setHeaderPassword('');
+    setHeaderDisplayName('');
+    setHeaderAuthError('');
     setAuthMenuOpen(false);
     setMobileMenuOpen(false);
   };
@@ -1003,6 +1015,11 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setAuthMode('login');
+                        setHeaderEmail('');
+                        setHeaderPhone('');
+                        setHeaderDob('');
+                        setHeaderPassword('');
+                        setHeaderDisplayName('');
                         setHeaderAuthError('');
                       }}
                       className={`flex-1 py-2 text-xs font-medium rounded-full transition cursor-pointer ${
@@ -1017,6 +1034,11 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setAuthMode('signup');
+                        setHeaderEmail('');
+                        setHeaderPhone('');
+                        setHeaderDob('');
+                        setHeaderPassword('');
+                        setHeaderDisplayName('');
                         setHeaderAuthError('');
                       }}
                       className={`flex-1 py-2 text-xs font-medium rounded-full transition cursor-pointer ${
@@ -1044,7 +1066,7 @@ export default function App() {
                   </div>
                 )}
 
-                <form onSubmit={handleHeaderEmailAuth} className="space-y-4">
+                <form key={authMode} onSubmit={handleHeaderEmailAuth} autoComplete="off" className="space-y-4">
                   {authMode === 'signup' && (
                     <div>
                       <label className="block text-xs font-medium text-[#5f6368] mb-1">
@@ -1052,6 +1074,8 @@ export default function App() {
                       </label>
                       <input
                         type="text"
+                        name="neoaegis_signup_fullname"
+                        autoComplete="off"
                         value={headerDisplayName}
                         onChange={e => setHeaderDisplayName(e.target.value)}
                         placeholder="e.g. Alex Mercer"
@@ -1066,6 +1090,8 @@ export default function App() {
                     </label>
                     <input
                       type="email"
+                      name={`neoaegis_${authMode}_email`}
+                      autoComplete="off"
                       required
                       value={headerEmail}
                       onChange={e => setHeaderEmail(e.target.value)}
@@ -1103,6 +1129,8 @@ export default function App() {
                         <Phone className="w-4 h-4 text-[#5f6368] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
                           type="tel"
+                          name={`neoaegis_${authMode}_phone`}
+                          autoComplete="off"
                           required
                           value={headerPhone}
                           onChange={e => setHeaderPhone(e.target.value.replace(/[^\d\s-]/g, ''))}
@@ -1137,6 +1165,8 @@ export default function App() {
                         <Calendar className="w-4 h-4 text-[#5f6368] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
                           type="date"
+                          name="neoaegis_signup_dob"
+                          autoComplete="off"
                           required
                           value={headerDob}
                           max={new Date().toISOString().split('T')[0]}
@@ -1155,6 +1185,8 @@ export default function App() {
                     </label>
                     <input
                       type="password"
+                      name={`neoaegis_${authMode}_password`}
+                      autoComplete="new-password"
                       required
                       value={headerPassword}
                       onChange={e => setHeaderPassword(e.target.value)}

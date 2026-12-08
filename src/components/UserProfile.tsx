@@ -95,6 +95,12 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
       } else {
         setUserEmails([]);
         setUserExports([]);
+        setEmail('');
+        setPhoneNumber('');
+        setDateOfBirth('');
+        setPassword('');
+        setDisplayName('');
+        setAuthError('');
       }
     });
     return unsubscribe;
@@ -199,6 +205,12 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
   // Sign out session
   const handleLogout = async () => {
     await signOutEnclaveSession();
+    setEmail('');
+    setPhoneNumber('');
+    setDateOfBirth('');
+    setPassword('');
+    setDisplayName('');
+    setAuthError('');
     setAuthSuccess('Logged out successfully.');
   };
 
@@ -418,14 +430,23 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
           </div>
 
           <div className="md:col-span-7 border-t md:border-t-0 md:border-l border-slate-200 pt-6 md:pt-0 md:pl-6">
-            <form onSubmit={handleAuthSubmit} className="space-y-4 text-left">
+            <form key={isSignUp ? 'signup' : 'login'} onSubmit={handleAuthSubmit} autoComplete="off" className="space-y-4 text-left">
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 mb-3">
                 <span className="text-[10px] font-mono text-slate-400 uppercase tracking-wider">
                   {isSignUp ? 'REGISTER ANALYST' : 'LOG IN TO VAULT'}
                 </span>
                 <button
                   type="button"
-                  onClick={() => setIsSignUp(!isSignUp)}
+                  onClick={() => {
+                    setIsSignUp(!isSignUp);
+                    setEmail('');
+                    setPhoneNumber('');
+                    setDateOfBirth('');
+                    setPassword('');
+                    setDisplayName('');
+                    setAuthError('');
+                    setAuthSuccess('');
+                  }}
                   className="text-xs text-indigo-600 hover:underline font-bold"
                 >
                   {isSignUp ? 'Already have an account? Sign In' : 'Need an account? Sign Up'}
@@ -437,6 +458,8 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
                   <label className="block text-[11px] font-mono text-slate-500 mb-1">ANALYST DISPNAME (OPTIONAL)</label>
                   <input 
                     type="text"
+                    name="neoaegis_profile_signup_fullname"
+                    autoComplete="off"
                     value={displayName}
                     onChange={e => setDisplayName(e.target.value)}
                     placeholder="e.g. Threat Analyst Alpha"
@@ -449,6 +472,8 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
                 <label className="block text-[11px] font-mono text-slate-500 mb-1">AUTHORIZED CORPORATE EMAIL</label>
                 <input 
                   type="email"
+                  name={`neoaegis_profile_${isSignUp ? 'signup' : 'login'}_email`}
+                  autoComplete="off"
                   required
                   value={email}
                   onChange={e => setEmail(e.target.value)}
@@ -479,6 +504,8 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
                   </select>
                   <input 
                     type="tel"
+                    name={`neoaegis_profile_${isSignUp ? 'signup' : 'login'}_phone`}
+                    autoComplete="off"
                     required
                     value={phoneNumber}
                     onChange={e => setPhoneNumber(e.target.value.replace(/[^\d\s-]/g, ''))}
@@ -503,6 +530,8 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
                   </div>
                   <input
                     type="date"
+                    name="neoaegis_profile_signup_dob"
+                    autoComplete="off"
                     required
                     value={dateOfBirth}
                     max={new Date().toISOString().split('T')[0]}
@@ -518,6 +547,8 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
                 </label>
                 <input 
                   type="password"
+                  name={`neoaegis_profile_${isSignUp ? 'signup' : 'login'}_password`}
+                  autoComplete="new-password"
                   required
                   value={password}
                   onChange={e => setPassword(e.target.value)}
