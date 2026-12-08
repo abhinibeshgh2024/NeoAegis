@@ -945,47 +945,91 @@ export function classifyGranularEmailTier(
   };
 }
 
+function detectCsvDelimiter(content: string): number {
+  const sampleEnd = Math.min(content.length, 4096);
+  let inQuotes = false;
+  let commas = 0;
+  let semicolons = 0;
+  let tabs = 0;
+  for (let i = 0; i < sampleEnd; i++) {
+    const ch = content.charCodeAt(i);
+    if (ch === 34) {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === 44) commas++;
+      else if (ch === 59) semicolons++;
+      else if (ch === 9) tabs++;
+      else if (ch === 10 || ch === 13) {
+        if (commas + semicolons + tabs > 0) break;
+      }
+    }
+  }
+  if (commas === 0 && tabs > 0 && tabs >= semicolons) return 9;
+  if (commas === 0 && semicolons > 0) return 59;
+  return 44;
+}
+
+function isClosingQuoteAhead(content: string, quoteIdx: number, delimCode: number, len: number): boolean {
+  let j = quoteIdx + 1;
+  while (j < len) {
+    const next = content.charCodeAt(j);
+    if (next === delimCode || next === 10 || next === 13) return true;
+    if (next === 32 || (delimCode !== 9 && next === 9)) {
+      j++;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 function parseCsvRecordsFast(content: string): string[][] {
+  const cleanContent = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+  const delimCode = detectCsvDelimiter(cleanContent);
   const rows: string[][] = [];
   let row: string[] = [];
   let inQuotes = false;
   let fieldStart = 0;
   let currentParts: string[] | null = null;
-  const len = content.length;
+  let quotedCharCount = 0;
+  const len = cleanContent.length;
 
   for (let i = 0; i < len; i++) {
-    const ch = content.charCodeAt(i);
+    const ch = cleanContent.charCodeAt(i);
     if (ch === 34) { // '"'
-      if (inQuotes && content.charCodeAt(i + 1) === 34) {
+      if (inQuotes && cleanContent.charCodeAt(i + 1) === 34) {
         if (!currentParts) currentParts = [];
-        currentParts.push(content.slice(fieldStart, i), '"');
+        currentParts.push(cleanContent.slice(fieldStart, i), '"');
         i++;
         fieldStart = i + 1;
-      } else {
-        if (!inQuotes && i === fieldStart) {
-          inQuotes = true;
-          fieldStart = i + 1;
-        } else if (inQuotes) {
-          if (!currentParts) currentParts = [];
-          currentParts.push(content.slice(fieldStart, i));
-          inQuotes = false;
-          fieldStart = i + 1;
-        }
+      } else if (!inQuotes && i === fieldStart) {
+        inQuotes = true;
+        quotedCharCount = 0;
+        fieldStart = i + 1;
+      } else if (inQuotes && isClosingQuoteAhead(cleanContent, i, delimCode, len)) {
+        if (!currentParts) currentParts = [];
+        currentParts.push(cleanContent.slice(fieldStart, i));
+        inQuotes = false;
+        quotedCharCount = 0;
+        fieldStart = i + 1;
       }
-    } else if (ch === 44 && !inQuotes) { // ','
+    } else if (ch === delimCode && !inQuotes) {
       const rawVal = currentParts
-        ? (currentParts.push(content.slice(fieldStart, i)), currentParts.join(''))
-        : content.slice(fieldStart, i);
+        ? (currentParts.push(cleanContent.slice(fieldStart, i)), currentParts.join(''))
+        : cleanContent.slice(fieldStart, i);
       row.push(rawVal.trim());
       currentParts = null;
       fieldStart = i + 1;
-    } else if ((ch === 10 || ch === 13) && !inQuotes) { // '\n' or '\r'
+    } else if ((ch === 10 || ch === 13) && (!inQuotes || quotedCharCount > 80000)) {
+      // Safety guard: if an opening quote is genuinely unclosed past 80k chars, recover cleanly at newline
+      inQuotes = false;
+      quotedCharCount = 0;
       const rawVal = currentParts
-        ? (currentParts.push(content.slice(fieldStart, i)), currentParts.join(''))
-        : content.slice(fieldStart, i);
+        ? (currentParts.push(cleanContent.slice(fieldStart, i)), currentParts.join(''))
+        : cleanContent.slice(fieldStart, i);
       row.push(rawVal.trim());
       currentParts = null;
-      if (ch === 13 && content.charCodeAt(i + 1) === 10) {
+      if (ch === 13 && cleanContent.charCodeAt(i + 1) === 10) {
         i++;
       }
       if (row.some(cell => cell.length > 0)) {
@@ -993,13 +1037,15 @@ function parseCsvRecordsFast(content: string): string[][] {
       }
       row = [];
       fieldStart = i + 1;
+    } else if (inQuotes) {
+      quotedCharCount++;
     }
   }
 
   if (fieldStart <= len) {
     const tailVal = currentParts
-      ? (currentParts.push(content.slice(fieldStart)), currentParts.join(''))
-      : content.slice(fieldStart);
+      ? (currentParts.push(cleanContent.slice(fieldStart)), currentParts.join(''))
+      : cleanContent.slice(fieldStart);
     row.push(tailVal.trim());
   }
   if (row.some(cell => cell.length > 0)) {
@@ -1013,25 +1059,47 @@ function buildCsvColumnMapping(headerRow: string[]) {
   const hasHeader =
     firstCols.some(c =>
       [
-        'subject', 'title', 'body', 'text', 'emailtext', 'bodytext', 'content', 'message',
+        'subject', 'title', 'emailsubject', 'email_subject',
+        'body', 'text', 'text_combined', 'textcombined', 'emailtext', 'email_text',
+        'bodytext', 'body_text', 'emailbody', 'email_body', 'content', 'content_text',
+        'message', 'message_text', 'mail', 'msg', 'payload', 'raw_text',
         'label', 'class', 'category', 'actual', 'actualstatus', 'status', 'tier',
-        'emailtype', 'spam', 'isspam', 'target', 'type', 'sender', 'from', 'email', 'v1', 'v2'
+        'emailtype', 'email_type', 'spam', 'isspam', 'is_spam', 'target', 'type',
+        'spam_ham', 'y', 'sender', 'from', 'email', 'sender_email', 'from_email', 'v1', 'v2'
       ].includes(c)
     );
 
-  const subjIdx = hasHeader ? firstCols.findIndex(c => c === 'subject' || c === 'title') : 0;
-  const bodyIdx = hasHeader
+  const subjIdx = hasHeader
+    ? firstCols.findIndex(c => c === 'subject' || c === 'title' || c === 'emailsubject' || c === 'email_subject')
+    : 0;
+  let bodyIdx = hasHeader
     ? firstCols.findIndex(c =>
         c === 'body' ||
         c === 'text' ||
+        c === 'text_combined' ||
+        c === 'textcombined' ||
         c === 'emailtext' ||
+        c === 'email_text' ||
         c === 'bodytext' ||
+        c === 'body_text' ||
+        c === 'emailbody' ||
+        c === 'email_body' ||
         c === 'content' ||
+        c === 'content_text' ||
         c === 'message' ||
+        c === 'message_text' ||
+        c === 'mail' ||
+        c === 'msg' ||
+        c === 'payload' ||
+        c === 'raw_text' ||
         c === 'v2'
       )
     : 1;
-  const senderIdx = hasHeader ? firstCols.findIndex(c => c === 'sender' || c === 'from' || c === 'email') : 2;
+  const senderIdx = hasHeader
+    ? firstCols.findIndex(
+        c => c === 'sender' || c === 'from' || c === 'email' || c === 'sender_email' || c === 'from_email'
+      )
+    : 2;
   const labelIdx = hasHeader
     ? firstCols.findIndex(c =>
         c === 'label' ||
@@ -1042,14 +1110,24 @@ function buildCsvColumnMapping(headerRow: string[]) {
         c === 'status' ||
         c === 'tier' ||
         c === 'emailtype' ||
+        c === 'email_type' ||
         c === 'spam' ||
         c === 'isspam' ||
+        c === 'is_spam' ||
         c === 'target' ||
         c === 'type' ||
+        c === 'spam_ham' ||
+        c === 'y' ||
         c === 'v1'
       )
     : 3;
   const headersIdx = hasHeader ? firstCols.findIndex(c => c === 'rawheaders' || c === 'headers') : -1;
+
+  if (hasHeader && bodyIdx === -1 && subjIdx === -1) {
+    bodyIdx = firstCols.findIndex(
+      (c, idx) => idx !== labelIdx && idx !== senderIdx && idx !== headersIdx && c !== 'id' && c !== 'index'
+    );
+  }
 
   return { hasHeader, subjIdx, bodyIdx, senderIdx, labelIdx, headersIdx };
 }
@@ -1060,12 +1138,12 @@ function rowToTrainingSample(
   batchStamp: number,
   colMap: ReturnType<typeof buildCsvColumnMapping>
 ): TrainingSample | null {
-  if (cols.length < 2) return null;
+  if (cols.length === 0 || !cols.some(c => c.trim().length > 0)) return null;
   const { hasHeader, subjIdx, bodyIdx, senderIdx, labelIdx, headersIdx } = colMap;
 
   let rawBody = '';
   if (hasHeader) {
-    rawBody = bodyIdx >= 0 ? cols[bodyIdx] || '' : subjIdx >= 0 ? cols[subjIdx] || '' : '';
+    rawBody = bodyIdx >= 0 ? cols[bodyIdx] || '' : subjIdx >= 0 ? cols[subjIdx] || '' : cols[0] || '';
   } else {
     rawBody = cols[1] || cols[0] || '';
   }
@@ -1082,6 +1160,8 @@ function rowToTrainingSample(
   }
   const subject = rawSubject || '(No Subject)';
   const body = rawBody || subject;
+  if (!subject && !body) return null;
+
   const sender = hasHeader
     ? senderIdx >= 0 && cols[senderIdx]
       ? cols[senderIdx]

@@ -537,13 +537,20 @@ export function saveUserBatchReportMeta(
 export function mergeSamplesByKey(primary: TrainingSample[], secondary: TrainingSample[]): TrainingSample[] {
   const seen = new Set<string>();
   const merged: TrainingSample[] = [];
-  for (const s of [...primary, ...secondary]) {
-    if (!s) continue;
-    const key = `${String(s.subject || '').trim().toLowerCase()}::${String(s.sender || '').trim().toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(s);
-  }
+  const pushList = (list: TrainingSample[]) => {
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (!s) continue;
+      const key = s.id
+        ? `id:${String(s.id)}`
+        : `${String(s.subject || '').trim().toLowerCase()}::${String(s.sender || '').trim().toLowerCase()}::${String(s.body || '').trim().toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(s);
+    }
+  };
+  pushList(primary);
+  pushList(secondary);
   return merged;
 }
 
@@ -563,21 +570,26 @@ export function mergeImagesByKey(
   return merged;
 }
 
-export function mergeBatchRowsByKey<T extends { id?: string; subject?: string; sender?: string }>(
+export function mergeBatchRowsByKey<T extends { id?: string; subject?: string; sender?: string; body?: string }>(
   primary: T[],
   secondary: T[]
 ): T[] {
   const seen = new Set<string>();
   const merged: T[] = [];
-  for (const row of [...primary, ...secondary]) {
-    if (!row) continue;
-    const key = row.id
-      ? String(row.id)
-      : `${String(row.subject || '').trim().toLowerCase()}::${String(row.sender || '').trim().toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(row);
-  }
+  const pushList = (list: T[]) => {
+    for (let i = 0; i < list.length; i++) {
+      const row = list[i];
+      if (!row) continue;
+      const key = row.id
+        ? `id:${String(row.id)}`
+        : `${String(row.subject || '').trim().toLowerCase()}::${String(row.sender || '').trim().toLowerCase()}::${String(row.body || '').trim().toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(row);
+    }
+  };
+  pushList(primary);
+  pushList(secondary);
   return merged;
 }
 
@@ -947,7 +959,7 @@ export async function syncUserWorkspaceToBackend(
 ): Promise<boolean> {
   if (!uid) return false;
   try {
-    const CHUNK_LIMIT = 2500;
+    const CHUNK_LIMIT = 10000;
     const hasLargeBatch = Array.isArray(patch.batchRows) && patch.batchRows.length > CHUNK_LIMIT;
     const hasLargeTrainer = Array.isArray(patch.trainerSamples) && patch.trainerSamples.length > CHUNK_LIMIT;
 

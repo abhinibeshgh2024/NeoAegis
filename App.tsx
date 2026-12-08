@@ -181,14 +181,17 @@ export default function App() {
     const cloudDatasetDocs = await fetchUserDatasetEmails(uid);
     if (cloudDatasetDocs.length > 0) {
       const existingTrainer = loadUserTrainerSamples(uid);
-      const trainerKeySet = new Set(
-        existingTrainer.map(s => `${String(s.subject).trim().toLowerCase()}::${String(s.sender).trim().toLowerCase()}`)
-      );
+      const trainerKeySet = new Set<string>();
+      for (const s of existingTrainer) {
+        if (s.id) trainerKeySet.add(`id:${s.id}`);
+        trainerKeySet.add(`${String(s.subject).trim().toLowerCase()}::${String(s.sender).trim().toLowerCase()}::${String(s.body).trim().toLowerCase()}`);
+      }
       const hydratedTrainerAdditions: TrainingSample[] = [];
       for (const doc of cloudDatasetDocs) {
-        const key = `${String(doc.subject).trim().toLowerCase()}::${String(doc.sender).trim().toLowerCase()}`;
-        if (!trainerKeySet.has(key)) {
-          trainerKeySet.add(key);
+        const contentKey = `${String(doc.subject).trim().toLowerCase()}::${String(doc.sender).trim().toLowerCase()}::${String(doc.body).trim().toLowerCase()}`;
+        if ((!doc.id || !trainerKeySet.has(`id:${doc.id}`)) && !trainerKeySet.has(contentKey)) {
+          if (doc.id) trainerKeySet.add(`id:${doc.id}`);
+          trainerKeySet.add(contentKey);
           hydratedTrainerAdditions.push({
             id: doc.id,
             subject: doc.subject,
@@ -206,14 +209,17 @@ export default function App() {
       }
 
       const existingBatch = loadUserBatchRows(uid) || [];
-      const batchKeySet = new Set(
-        existingBatch.map((b: any) => `${String(b.subject).trim().toLowerCase()}::${String(b.sender).trim().toLowerCase()}`)
-      );
+      const batchKeySet = new Set<string>();
+      for (const b of existingBatch) {
+        if (b.id) batchKeySet.add(`id:${b.id}`);
+        batchKeySet.add(`${String(b.subject).trim().toLowerCase()}::${String(b.sender).trim().toLowerCase()}::${String(b.body || '').trim().toLowerCase()}`);
+      }
       const hydratedBatchAdditions: any[] = [];
       for (const doc of cloudDatasetDocs) {
-        const key = `${String(doc.subject).trim().toLowerCase()}::${String(doc.sender).trim().toLowerCase()}`;
-        if (!batchKeySet.has(key)) {
-          batchKeySet.add(key);
+        const contentKey = `${String(doc.subject).trim().toLowerCase()}::${String(doc.sender).trim().toLowerCase()}::${String(doc.body).trim().toLowerCase()}`;
+        if ((!doc.id || !batchKeySet.has(`id:${doc.id}`)) && !batchKeySet.has(contentKey)) {
+          if (doc.id) batchKeySet.add(`id:${doc.id}`);
+          batchKeySet.add(contentKey);
           hydratedBatchAdditions.push({
             id: doc.id,
             subject: doc.subject,
