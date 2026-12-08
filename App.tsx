@@ -252,7 +252,7 @@ export default function App() {
     setActiveModel(resolvedModel);
     setModelVersion(v => v + 1);
 
-    // 3. Hydrate Personal Audit Stream & Exports strictly for this uid
+    // 3. Hydrate Personal Assessments & Exports strictly for this uid
     const datasetLabelLookup = new Map<string, TrainingSample['label']>();
     for (const s of loadUserTrainerSamples(uid)) {
       datasetLabelLookup.set(`${String(s.subject).trim().toLowerCase()}::${String(s.sender).trim().toLowerCase()}`, s.label);
@@ -1313,11 +1313,11 @@ export default function App() {
       {/* Main Container Layout */}
       <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 md:py-8 flex-1">
         
-        {/* Content Wrapper + Side element splitter */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Full-Width Main Workspace Container */}
+        <div className="w-full">
           
           {/* Main workspace container based on active Tab selection */}
-          <div className="lg:col-span-8 bg-white border border-[#dadce0] p-5 md:p-6 rounded-2xl min-h-[500px]">
+          <div className="w-full bg-white border border-[#dadce0] p-5 md:p-6 rounded-2xl min-h-[500px]">
             {currentTab === 'dashboard' && (
               <Dashboard 
                 records={emails} 
@@ -1367,7 +1367,7 @@ export default function App() {
                         granularTier: sample.granularTier || tierInfo.granularTier,
                         spamScore: 0,
                         phishingLikelihood: 0,
-                        source: 'audit_stream'
+                        source: 'manual'
                       }
                     ]);
                     const idToken = await getFirebaseIdTokenSafely();
@@ -1444,15 +1444,15 @@ export default function App() {
                 currentUserUid={currentUser?.uid}
                 onAddEmailRecords={handleAddNewEmails}
                 onCollectiveModelSynced={handleCollectiveModelSynced}
+                onStageCsvToTrainer={(batchSamples) => {
+                  setIncomingEmailSamples(prev => mergeSamplesByKey(batchSamples, prev));
+                  setPreferredTrainerUnit('text');
+                }}
                 onSendBatchToTrainer={async (batchSamples) => {
-                  setIncomingEmailSamples(prev => [...batchSamples, ...prev]);
+                  setIncomingEmailSamples(prev => mergeSamplesByKey(batchSamples, prev));
                   if (currentUser) {
-                    const current = loadUserTrainerSamples(currentUser.uid);
-                    const existingIds = new Set(current.map(s => s.id));
-                    const additions = batchSamples.filter(s => !existingIds.has(s.id));
-                    if (additions.length > 0) {
-                      saveUserTrainerSamples(currentUser.uid, [...additions, ...current]);
-                    }
+                    const merged = mergeSamplesByKey(batchSamples, loadUserTrainerSamples(currentUser.uid));
+                    saveUserTrainerSamples(currentUser.uid, merged);
                     const idToken = await getFirebaseIdTokenSafely();
                     const synced = await contributeSamplesToBackend(
                       currentUser.uid,
@@ -1489,7 +1489,6 @@ export default function App() {
             {currentTab === 'trainer' && currentUser && (
               <TrainerLab
                 currentUserUid={currentUser.uid}
-                auditEmails={emails}
                 activeModel={activeModel}
                 onModelUpdated={handleModelUpdated}
                 incomingEmailSamples={incomingEmailSamples}
@@ -1526,104 +1525,6 @@ export default function App() {
               />
             )}
           </div>
-
-          {/* Right quick list bar: Personal Isolated Inbound Audit Stream */}
-          <aside className="lg:col-span-4 bg-white border border-[#dadce0] p-5 rounded-2xl max-h-[720px] overflow-y-auto space-y-4">
-            
-            <div className="border-b border-[#f1f3f4] pb-3 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <h2 className="text-sm font-medium text-[#202124] truncate">Personal Audit Stream</h2>
-                <InfoButton
-                  title="Personal Audit Stream"
-                  description={`Isolated to ${currentUser?.email || 'your account'}. Other users' records and telemetry are never displayed.`}
-                  align="left"
-                />
-              </div>
-              <span className="px-2 py-0.5 bg-[#e8f0fe] text-[#1967d2] rounded-full text-[11px] font-medium shrink-0">
-                {emails.length} messages
-              </span>
-            </div>
-
-            {emails.length === 0 ? (
-              <div className="p-6 bg-[#f8f9fa] border border-[#dadce0] rounded-xl text-center space-y-3">
-                <Mail className="w-7 h-7 text-[#1a73e8] mx-auto" />
-                <div className="space-y-1">
-                  <h3 className="text-xs font-medium text-[#202124]">Blank Personal Stream</h3>
-                  <p className="text-[11px] text-[#5f6368] leading-relaxed">
-                    Your private vault starts completely empty with zero pre-made emails. Scan a message in <strong className="text-[#202124]">Mail Body Scanner</strong> or upload a CSV in <strong className="text-[#202124]">Batch CSV Auditor</strong>.
-                  </p>
-                </div>
-                <div className="flex flex-col gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setCurrentTab('email')}
-                    className="w-full py-2 bg-[#1a73e8] hover:bg-[#1557b0] text-white text-xs font-medium rounded-full transition cursor-pointer"
-                  >
-                    Open Mail Body Scanner
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCurrentTab('batch')}
-                    className="w-full py-2 bg-white hover:bg-[#e8f0fe] text-[#1a73e8] border border-[#dadce0] text-xs font-medium rounded-full transition flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <FileSpreadsheet className="w-3.5 h-3.5" />
-                    <span>Upload Batch CSV</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {emails.slice(0, 60).map(mail => {
-                  const isActive = selectedEmail?.id === mail.id;
-                  
-                  return (
-                    <div 
-                      key={mail.id}
-                      onClick={() => {
-                        setSelectedEmail(mail);
-                        if (currentTab !== 'dashboard' && currentTab !== 'email') {
-                          setCurrentTab('dashboard');
-                        }
-                      }}
-                      className={`p-3.5 rounded-xl border text-left transition duration-150 cursor-pointer ${
-                        isActive 
-                          ? 'bg-[#e8f0fe]/60 border-[#1a73e8]' 
-                          : 'bg-white border-[#dadce0] hover:bg-[#f8f9fa]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-mono font-medium text-[#5f6368]">{mail.id.toUpperCase()}</span>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
-                          mail.metrics.spamScore > 50 
-                            ? 'bg-[#fce8e6] text-[#c5221f]' 
-                            : 'bg-[#e6f4ea] text-[#137333]'
-                        }`}>
-                          Risk: {mail.metrics.spamScore}%
-                        </span>
-                      </div>
-
-                      <h4 className="text-xs font-medium text-[#202124] mt-1.5 truncate">{mail.subject}</h4>
-                      <p className="text-[11px] text-[#5f6368] mt-0.5 truncate">{mail.sender}</p>
-
-                      <div className="mt-2.5 pt-2 border-t border-[#f1f3f4] flex items-center justify-between text-[11px] text-[#5f6368]">
-                        <span>{new Date(mail.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                        <span className="text-[#1a73e8] font-medium flex items-center">
-                          <span>Inspect</span>
-                          <ChevronRight className="w-3.5 h-3.5 ml-0.5" />
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-                {emails.length > 60 && (
-                  <p className="text-[11px] text-center text-[#5f6368] pt-2 tabular-nums">
-                    Showing latest 60 of {emails.length.toLocaleString()} messages. Use Batch CSV Auditor pagination to browse all rows.
-                  </p>
-                )}
-              </div>
-            )}
-
-          </aside>
 
         </div>
 

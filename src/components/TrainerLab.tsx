@@ -27,7 +27,6 @@ import {
 import {
   CSV_SCHEMA_EXAMPLE_CONTENT,
   CollectiveBackendStats,
-  ModelSelectionMode,
   parseDatasetFileContentAsync,
   prepareModelVocabCache,
   trainLocalClassifier,
@@ -41,10 +40,7 @@ import {
   saveUserTrainerImages,
   classifyGranularEmailTier,
   GRANULAR_TIER_META,
-  getActiveModelPreference,
-  setActiveModelPreference,
   loadUserTrainedModel,
-  loadPersonalTrainedModel,
   mergeSamplesByKey,
   mergeImagesByKey,
   contributeSamplesToBackend,
@@ -67,7 +63,6 @@ import InfoButton from './InfoButton';
 
 interface TrainerLabProps {
   currentUserUid: string;
-  auditEmails: EmailRecord[];
   activeModel: TrainedModelArtifact | null;
   onModelUpdated: (model: TrainedModelArtifact | null) => void;
   incomingEmailSamples?: TrainingSample[];
@@ -116,7 +111,6 @@ function getTierBadgeClasses(tier: GranularThreatTier): string {
 
 export default function TrainerLab({
   currentUserUid,
-  auditEmails,
   activeModel,
   onModelUpdated,
   incomingEmailSamples = [],
@@ -129,7 +123,6 @@ export default function TrainerLab({
 }: TrainerLabProps) {
   // Active Unit Mode inside Trainer: Text & Header Unit vs Image Training Unit
   const [trainerUnit, setTrainerUnit] = useState<'text' | 'image'>(preferredUnit || 'text');
-  const [modelMode, setModelMode] = useState<ModelSelectionMode>(() => getActiveModelPreference(currentUserUid));
   const [isRetrainingCollective, setIsRetrainingCollective] = useState(false);
 
   useEffect(() => {
@@ -149,10 +142,9 @@ export default function TrainerLab({
   const [newBody, setNewBody] = useState('');
   const [newLabel, setNewLabel] = useState<EmailLabel>('phishing');
 
-  // Pre-insert CSV/JSON upload preview modal state + pagination
+  // CSV/JSON upload breakdown inspection modal state + pagination
   const [pendingCsvModal, setPendingCsvModal] = useState<PendingCsvModalState | null>(null);
   const [modalTierFilter, setModalTierFilter] = useState<'all' | GranularThreatTier>('all');
-  const [alsoSyncToOtherSections, setAlsoSyncToOtherSections] = useState(true);
   const [csvUploadProgress, setCsvUploadProgress] = useState<{ pct: number; stage: string } | null>(null);
   const [stagingPage, setStagingPage] = useState<number>(1);
   const [modalPage, setModalPage] = useState<number>(1);
@@ -222,7 +214,6 @@ export default function TrainerLab({
 
     if (uidChanged) {
       setSamples(hydratedSamples);
-      setModelMode(getActiveModelPreference(currentUserUid));
       setImageSamples(hydratedImages);
       setImagesHydrated(true);
       setProbeResult(null);
@@ -406,7 +397,7 @@ export default function TrainerLab({
     setModalPage(1);
   }, [modalTierFilter, pendingCsvModal?.fileName]);
 
-  // Upload CSV or JSON text dataset -> Async Chunked Parse + Score + Open Pre-Insert Breakdown Popup Modal
+  // Upload CSV or JSON text dataset -> Async Chunked Parse + Score + Immediately Stage ALL Mails + Open Breakdown Summary
   const handleDatasetUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -418,7 +409,7 @@ export default function TrainerLab({
       const text = await file.text();
       const parsed = await parseDatasetFileContentAsync(text, file.name, (pct, parsedCount) => {
         setCsvUploadProgress({
-          pct: Math.max(5, Math.round(pct * 0.5)),
+          pct: Math.max(5, Math.round(pct * 0.4)),
           stage: `Parsing dataset (${parsedCount.toLocaleString()} emails parsed)...`
         });
       });
@@ -465,11 +456,67 @@ export default function TrainerLab({
         };
         if (i > 0 && i % CHUNK === 0) {
           setCsvUploadProgress({
-            pct: 50 + Math.round((i / parsed.length) * 48),
+            pct: 40 + Math.round((i / parsed.length) * 30),
             stage: `Categorizing & scoring (${i.toLocaleString()} / ${parsed.length.toLocaleString()})...`
           });
           await new Promise(r => setTimeout(r, 0));
         }
+      }
+
+      // Immediately stage ALL uploaded CSV emails into this user's private dataset
+      const stagedSamples: TrainingSample[] = analyzedRows.map(({ included: _included, ...sample }) => sample);
+      const nextSamples = mergeSamplesByKey(stagedSamples, samples);
+      setSamples(nextSamples);
+      saveUserTrainerSamples(currentUserUid, nextSamples);
+
+      setCsvUploadProgress({
+        pct: 72,
+        stage: `Saving ${stagedSamples.length.toLocaleString()} emails to your profile & shared training...`
+      });
+
+      const idToken = await getFirebaseIdTokenSafely();
+      await syncUserWorkspaceToBackend(currentUserUid, idToken, {
+        trainerSamples: nextSamples
+      });
+
+      await saveUserDatasetEmailsBatch(
+        currentUserUid,
+        stagedSamples.slice(0, 250).map(s => ({
+          id: s.id,
+          subject: s.subject,
+          sender: s.sender,
+          body: s.body,
+          rawHeaders: s.rawHeaders || `From: ${s.sender}`,
+          label: s.label,
+          granularTier: s.granularTier || 'spam',
+          spamScore: s.evaluatedScore ?? 50,
+          phishingLikelihood: s.evaluatedPhishingScore ?? 40,
+          source: 'upload'
+        }))
+      );
+
+      onArchiveUploadedCsvEmails?.(stagedSamples);
+
+      const backendRes = await contributeSamplesToBackend(
+        currentUserUid,
+        idToken,
+        stagedSamples,
+        {
+          trainSplitRatio: trainSplitPct / 100,
+          learningRate,
+          smoothingLambda,
+          epochs
+        },
+        true,
+        (uploadedCount, totalCount) => {
+          setCsvUploadProgress({
+            pct: Math.min(98, 72 + Math.round((uploadedCount / Math.max(1, totalCount)) * 26)),
+            stage: `Contributing chunk ${uploadedCount.toLocaleString()} / ${totalCount.toLocaleString()} to shared software model...`
+          });
+        }
+      );
+      if (backendRes.ok) {
+        onCollectiveModelSynced?.(backendRes.model, backendRes.stats);
       }
 
       setModalTierFilter('all');
@@ -477,6 +524,11 @@ export default function TrainerLab({
       setPendingCsvModal({
         fileName: file.name,
         rows: analyzedRows
+      });
+      setStatusMessage({
+        type: 'success',
+        text: `Staged all ${stagedSamples.length.toLocaleString()} email(s) from "${file.name}" into your private Profile Dataset & Batch CSV Auditor${backendRes.ok && backendRes.stats ? ` and trained the shared software model (${backendRes.stats.totalCombinedEmails.toLocaleString()} combined emails)` : ''}.`,
+        action: nextSamples.length >= 4 ? 'train_text' : undefined
       });
     } catch (err: any) {
       setStatusMessage({
@@ -518,26 +570,17 @@ export default function TrainerLab({
   const handleConfirmPendingCsvInsert = async (trainImmediately = false) => {
     if (!pendingCsvModal) return;
     const fileName = pendingCsvModal.fileName;
+    const allModalIds = new Set(pendingCsvModal.rows.map(r => r.id));
     const selected = pendingCsvModal.rows
       .filter(r => r.included)
       .map(({ included: _included, ...sample }) => sample);
 
-    if (selected.length === 0) {
-      setStatusMessage({
-        type: 'error',
-        text: 'Select at least one email row before inserting into the Trainer dataset.'
-      });
-      return;
-    }
-
-    const nextSamples = mergeSamplesByKey(selected, samples);
+    // Sync any label/exclusion adjustments made inside the summary modal
+    const remainingOtherSamples = samples.filter(s => !allModalIds.has(s.id));
+    const nextSamples = mergeSamplesByKey(selected, remainingOtherSamples);
     setSamples(nextSamples);
     saveUserTrainerSamples(currentUserUid, nextSamples);
     setPendingCsvModal(null);
-    setCsvUploadProgress({
-      pct: 10,
-      stage: `Saving ${selected.length.toLocaleString()} emails to your Vault & collective model...`
-    });
 
     try {
       const idToken = await getFirebaseIdTokenSafely();
@@ -545,77 +588,24 @@ export default function TrainerLab({
         trainerSamples: nextSamples
       });
 
-      await saveUserDatasetEmailsBatch(
-        currentUserUid,
-        selected.slice(0, 250).map(s => ({
-          id: s.id,
-          subject: s.subject,
-          sender: s.sender,
-          body: s.body,
-          rawHeaders: s.rawHeaders || `From: ${s.sender}`,
-          label: s.label,
-          granularTier: s.granularTier || 'spam',
-          spamScore: s.evaluatedScore ?? 50,
-          phishingLikelihood: s.evaluatedPhishingScore ?? 40,
-          source: 'upload'
-        }))
-      );
-
-      if (alsoSyncToOtherSections && onArchiveUploadedCsvEmails) {
-        onArchiveUploadedCsvEmails(selected);
-      }
-
-      // Contribute anonymized copies in chunks to Collective Backend & auto-retrain on final chunk
-      const backendRes = await contributeSamplesToBackend(
-        currentUserUid,
-        idToken,
-        selected,
-        {
-          trainSplitRatio: trainSplitPct / 100,
-          learningRate,
-          smoothingLambda,
-          epochs
-        },
-        true,
-        (uploadedCount, totalCount) => {
-          setCsvUploadProgress({
-            pct: Math.min(96, 15 + Math.round((uploadedCount / Math.max(1, totalCount)) * 80)),
-            stage: `Contributing chunk ${uploadedCount.toLocaleString()} / ${totalCount.toLocaleString()} to backend training...`
-          });
-        }
-      );
-      if (backendRes.ok) {
-        onCollectiveModelSynced?.(backendRes.model, backendRes.stats);
-      }
-
-      setCsvUploadProgress(null);
-
       if (trainImmediately) {
-        if (nextSamples.length < 4 && (!backendRes.stats || backendRes.stats.totalCombinedEmails < 4)) {
+        if (nextSamples.length < 4) {
           setStatusMessage({
             type: 'error',
-            text: `Inserted ${selected.length.toLocaleString()} email(s) from "${fileName}", but at least 4 total emails are required to train.`
+            text: `Staged ${selected.length.toLocaleString()} email(s) from "${fileName}", but at least 4 total emails are required to train.`
           });
           return;
         }
-        if (nextSamples.length >= 4) {
-          await runTextTraining(
-            nextSamples,
-            `Inserted ${selected.length.toLocaleString()} email(s) from "${fileName}" and trained Text Model`
-          );
-        } else if (backendRes.ok && backendRes.model) {
-          onModelUpdated(loadUserTrainedModel(currentUserUid));
-          setStatusMessage({
-            type: 'success',
-            text: `Inserted ${selected.length.toLocaleString()} email(s) from "${fileName}" and updated Collective Backend Model (${backendRes.stats?.totalCombinedEmails.toLocaleString() || 0} combined emails · ${(backendRes.model.evaluation.accuracy * 100).toFixed(1)}% Acc).`
-          });
-        }
+        await runTextTraining(
+          nextSamples,
+          `Trained software model on ${nextSamples.length.toLocaleString()} staged email(s)`
+        );
         return;
       }
 
       setStatusMessage({
         type: 'success',
-        text: `Saved ${selected.length.toLocaleString()} email(s) from "${fileName}" privately to your Trainer Dataset${alsoSyncToOtherSections ? ', Personal Audit Stream & Batch CSV Auditor' : ''}${backendRes.ok && backendRes.stats ? `, and trained Collective Backend Model (${backendRes.stats.totalCombinedEmails.toLocaleString()} combined emails)` : ''}.`,
+        text: `Confirmed ${selected.length.toLocaleString()} staged email(s) from "${fileName}" saved exclusively in your profile dataset.`,
         action: nextSamples.length >= 4 ? 'train_text' : undefined
       });
     } finally {
@@ -741,63 +731,7 @@ export default function TrainerLab({
     e.target.value = '';
   };
 
-  // Import samples directly from user's Personal Audit Stream
-  const handleImportFromAuditStream = async () => {
-    setStatusMessage(null);
-    if (auditEmails.length === 0) {
-      setStatusMessage({
-        type: 'error',
-        text: 'Your Personal Audit Stream is currently empty. Scan emails or upload a CSV dataset first.'
-      });
-      return;
-    }
 
-    const existingSubjects = new Set(samples.map(s => `${s.subject}::${s.sender}`.toLowerCase()));
-    const imported: TrainingSample[] = [];
-
-    auditEmails.forEach(mail => {
-      const key = `${mail.subject}::${mail.sender}`.toLowerCase();
-      if (existingSubjects.has(key)) return;
-      const inferredLabel: EmailLabel =
-        mail.metrics.phishingLikelihood >= 55
-          ? 'phishing'
-          : mail.isSpam || mail.metrics.spamScore >= 50
-          ? 'spam'
-          : 'legitimate';
-
-      imported.push({
-        id: `audit-${mail.id}-${Date.now()}`,
-        subject: mail.subject,
-        body: mail.body,
-        sender: mail.sender,
-        rawHeaders: mail.rawHeaders,
-        label: mail.groundTruthLabel || inferredLabel,
-        granularTier: mail.granularTier,
-        source: 'audit_stream'
-      });
-    });
-
-    if (imported.length === 0) {
-      setStatusMessage({
-        type: 'success',
-        text: 'All emails from your Personal Audit Stream are already staged in the training set.'
-      });
-      return;
-    }
-
-    setSamples(prev => [...imported, ...prev]);
-
-    const idToken = await getFirebaseIdTokenSafely();
-    const backendRes = await contributeSamplesToBackend(currentUserUid, idToken, imported, undefined, true);
-    if (backendRes.ok) {
-      onCollectiveModelSynced?.(backendRes.model, backendRes.stats);
-    }
-
-    setStatusMessage({
-      type: 'success',
-      text: `Imported ${imported.length} sample(s) from your Personal Audit Stream and updated Collective Backend Corpus.`
-    });
-  };
 
   const handleDownloadSampleTemplate = () => {
     const blob = new Blob([CSV_SCHEMA_EXAMPLE_CONTENT], { type: 'text/csv;charset=utf-8;' });
@@ -985,8 +919,15 @@ export default function TrainerLab({
           smoothingLambda,
           epochs
         },
-        true
+        true,
+        (uploadedCount, totalCount) => {
+          setCsvUploadProgress({
+            pct: Math.min(98, Math.round((uploadedCount / Math.max(1, totalCount)) * 100)),
+            stage: `Contributing dataset (${uploadedCount.toLocaleString()} / ${totalCount.toLocaleString()}) to shared software training...`
+          });
+        }
       );
+      setCsvUploadProgress(null);
       if (backendRes.ok) {
         onCollectiveModelSynced?.(backendRes.model, backendRes.stats);
       }
@@ -994,9 +935,10 @@ export default function TrainerLab({
       onModelUpdated(loadUserTrainedModel(currentUserUid) || trained);
       setStatusMessage({
         type: 'success',
-        text: `${prefixMsg || 'Text Classifier trained'} on ${trained.datasetSize} personal email(s) -> ${trained.vocabularySize} learned tokens, ${(trained.evaluation.accuracy * 100).toFixed(1)}% held-out accuracy.${backendRes.ok && backendRes.stats ? ` Also synced to Collective Backend Model (${backendRes.stats.totalCombinedEmails} combined emails).` : ''}`
+        text: `${prefixMsg || 'Text Classifier trained'} on ${trained.datasetSize.toLocaleString()} profile email(s) -> ${trained.vocabularySize} learned tokens, ${(trained.evaluation.accuracy * 100).toFixed(1)}% held-out accuracy.${backendRes.ok && backendRes.stats ? ` Dataset stays private to your profile while contributing to shared software training (${backendRes.stats.totalCombinedEmails.toLocaleString()} combined emails).` : ''}`
       });
     } catch (err: any) {
+      setCsvUploadProgress(null);
       setStatusMessage({ type: 'error', text: err?.message || 'Text model training failed.' });
     } finally {
       setIsTraining(false);
@@ -1020,27 +962,16 @@ export default function TrainerLab({
       setLiveHistory(res.model.history || []);
       setStatusMessage({
         type: 'success',
-        text: `Collective Backend Model trained on ${res.stats.totalCombinedEmails} combined emails across ${res.stats.contributorCount} contributor(s) -> ${(res.model.evaluation.accuracy * 100).toFixed(1)}% held-out accuracy (${res.model.vocabularySize} tokens).`
+        text: `Shared Software Model trained across ${res.stats.totalCombinedEmails.toLocaleString()} combined emails from ${res.stats.contributorCount} user(s) -> ${(res.model.evaluation.accuracy * 100).toFixed(1)}% held-out accuracy (${res.model.vocabularySize} tokens).`
       });
     } catch (err: any) {
       setStatusMessage({
         type: 'error',
-        text: err?.message || 'Failed to train Collective Backend Model.'
+        text: err?.message || 'Failed to train shared software model.'
       });
     } finally {
       setIsRetrainingCollective(false);
     }
-  };
-
-  const handleSelectModelMode = (nextMode: ModelSelectionMode) => {
-    setActiveModelPreference(currentUserUid, nextMode);
-    setModelMode(nextMode);
-    const resolved = loadUserTrainedModel(currentUserUid);
-    onModelUpdated(resolved);
-    setStatusMessage({
-      type: 'success',
-      text: `Active Scoring Engine preference set to "${nextMode === 'auto' ? 'Auto (Strongest Model)' : nextMode === 'collective' ? 'Collective Backend Model' : 'My Personal Model'}".`
-    });
   };
 
   // Run 100% client-side Image ML training
@@ -1226,7 +1157,7 @@ export default function TrainerLab({
     e.target.value = '';
   };
 
-  // Reset personal weights to fallback (collective or heuristic)
+  // Reset personal weights to fallback (shared model or heuristics)
   const handleResetBaseline = () => {
     clearUserTrainedModel(currentUserUid);
     const resolvedAfterClear = loadUserTrainedModel(currentUserUid);
@@ -1238,8 +1169,8 @@ export default function TrainerLab({
     setStatusMessage({
       type: 'success',
       text: resolvedAfterClear
-        ? 'Cleared your personal weights. Collective Backend Model remains active if selected.'
-        : 'Cleared personal weights. Baseline heuristic engines are now active.'
+        ? 'Cleared local weights. Shared Software Model remains active.'
+        : 'Cleared local weights. Baseline heuristic engines are now active.'
     });
   };
 
@@ -1334,7 +1265,7 @@ export default function TrainerLab({
                 Text Engine:{' '}
                 <strong className={hasTrainedTextUnit ? 'text-[#137333]' : 'text-[#1a73e8]'}>
                   {hasTrainedTextUnit
-                    ? `${activeModel?.ownerUid === 'collective-backend' ? 'Collective' : 'Personal'} (${activeModel?.datasetSize} msgs · ${activeModel?.vocabularySize} tokens · ${((activeModel?.evaluation.accuracy || 0) * 100).toFixed(1)}% Acc)`
+                    ? `Trained Software Model (${activeModel?.datasetSize} msgs · ${activeModel?.vocabularySize} tokens · ${((activeModel?.evaluation.accuracy || 0) * 100).toFixed(1)}% Acc)`
                     : 'Baseline Heuristics'}
                 </strong>
               </span>
@@ -1445,15 +1376,15 @@ export default function TrainerLab({
           </button>
         </div>
 
-        {/* Privacy-Preserving Collective Backend Corpus & Model Mode Strip */}
+        {/* Unified Collective Software Training Corpus (Per-User Datasets Saved Strictly in Profile) */}
         <div className="pt-3 border-t border-[#dadce0] bg-white rounded-xl p-3.5 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-xs font-medium text-[#202124]">
               <Server className="w-4 h-4 text-[#1a73e8]" />
-              <span>Combined Backend Training Corpus (Cross-User Privacy Enforced)</span>
+              <span>Shared Software Training Engine (User Datasets Saved Strictly Per Profile)</span>
               <InfoButton
-                title="Combined Backend Dataset & Isolation"
-                description="Uploaded datasets are stored in the backend corpus solely to train the shared classifier weights cleanly. Individual emails uploaded by one user are NEVER displayed or listed to any other user."
+                title="Shared Training & Strict Profile Privacy"
+                description="Your uploaded datasets and records remain saved exclusively in your own profile. Training performed by every user automatically contributes to improving the shared NeoAegis software model without exposing raw emails to anyone else."
                 align="left"
               />
             </div>
@@ -1475,7 +1406,7 @@ export default function TrainerLab({
                 <>
                   <span aria-hidden="true">&middot;</span>
                   <span>
-                    Collective Text Acc: <strong className="text-[#137333]">{(collectiveStats.collectiveModelAccuracy * 100).toFixed(1)}%</strong> ({collectiveStats.vocabularySize} tokens)
+                    Software Text Acc: <strong className="text-[#137333]">{(collectiveStats.collectiveModelAccuracy * 100).toFixed(1)}%</strong> ({collectiveStats.vocabularySize} tokens)
                   </span>
                 </>
               )}
@@ -1483,46 +1414,23 @@ export default function TrainerLab({
                 <>
                   <span aria-hidden="true">&middot;</span>
                   <span>
-                    Collective Vision Acc: <strong className="text-[#137333]">{(collectiveStats.collectiveImageAccuracy * 100).toFixed(1)}%</strong>
+                    Software Vision Acc: <strong className="text-[#137333]">{(collectiveStats.collectiveImageAccuracy * 100).toFixed(1)}%</strong>
                   </span>
                 </>
               )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 p-1 bg-[#f8f9fa] border border-[#dadce0] rounded-full text-[11px]">
-              {([
-                { id: 'auto', label: 'Auto Mode' },
-                { id: 'collective', label: 'Collective Model' },
-                { id: 'personal', label: 'My Personal Model' }
-              ] as { id: ModelSelectionMode; label: string }[]).map(opt => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => handleSelectModelMode(opt.id)}
-                  className={`px-2.5 py-1 rounded-full font-medium transition cursor-pointer ${
-                    modelMode === opt.id
-                      ? 'bg-[#e8f0fe] text-[#1967d2]'
-                      : 'text-[#5f6368] hover:text-[#202124]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              onClick={handleRetrainCollectiveModel}
-              disabled={isRetrainingCollective || (collectiveStats?.totalCombinedEmails ?? 0) < 4}
-              className="px-3.5 py-2 bg-[#1a73e8] hover:bg-[#1557b0] disabled:opacity-45 text-white rounded-full text-xs font-medium transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              id="train-collective-backend-btn"
-            >
-              <Server className="w-3.5 h-3.5" />
-              <span>{isRetrainingCollective ? 'Training Backend...' : 'Train Collective Model'}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={handleRetrainCollectiveModel}
+            disabled={isRetrainingCollective || (collectiveStats?.totalCombinedEmails ?? 0) < 4}
+            className="px-4 py-2 bg-[#1a73e8] hover:bg-[#1557b0] disabled:opacity-45 text-white rounded-full text-xs font-medium transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            id="train-collective-backend-btn"
+          >
+            <Server className="w-3.5 h-3.5" />
+            <span>{isRetrainingCollective ? 'Training Software Model...' : 'Retrain Shared Software Model'}</span>
+          </button>
         </div>
       </div>
 
@@ -2011,7 +1919,7 @@ export default function TrainerLab({
                   </h3>
                   <InfoButton
                     title="Dataset Ingestion & Re-Labeling"
-                    description="Upload .csv or .json datasets (subject, body, sender, label), import emails from your Personal Audit Stream, or re-label any row inline before training."
+                    description="Upload .csv or .json datasets (subject, body, sender, label) to automatically stage all mails in your profile dataset, or add and re-label rows inline before training."
                     align="left"
                   />
                 </div>
@@ -2032,15 +1940,6 @@ export default function TrainerLab({
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>Upload CSV / JSON</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleImportFromAuditStream}
-                    className="px-3.5 py-2 bg-white hover:bg-[#e8f0fe] text-[#1a73e8] border border-[#dadce0] text-xs font-medium rounded-full transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Import Audit Stream ({auditEmails.length})</span>
                   </button>
 
                   <button
@@ -2220,7 +2119,7 @@ export default function TrainerLab({
                           </span>
                         </td>
                         <td className="py-2.5 px-4 text-[11px] text-[#5f6368] capitalize whitespace-nowrap">
-                          {sample.source === 'audit_stream' ? 'Audit Stream' : sample.source || 'upload'}
+                          {sample.source === 'audit_stream' ? 'Scanned' : sample.source || 'upload'}
                         </td>
                         <td className="py-2.5 px-4">
                           <select
@@ -2256,7 +2155,7 @@ export default function TrainerLab({
                   {filteredSamples.length === 0 && (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-[#5f6368]">
-                        Your personal training staging table starts blank. Upload a CSV/JSON file, import from your Personal Audit Stream, or add a sample to begin.
+                        Your personal training staging table starts blank. Upload a CSV/JSON file or add a sample to begin.
                       </td>
                     </tr>
                   )}
@@ -2695,11 +2594,11 @@ export default function TrainerLab({
                 <div className="flex items-center gap-2">
                   <FileSpreadsheet className="w-5 h-5 text-[#1a73e8] shrink-0" />
                   <h3 id="csv-preview-modal-title" className="text-base font-medium text-[#202124] truncate">
-                    CSV Dataset Pre-Insert Inspection: {pendingCsvModal.fileName}
+                    CSV Dataset Staged &amp; Categorized: {pendingCsvModal.fileName}
                   </h3>
                 </div>
                 <p className="text-xs text-[#5f6368] mt-0.5 tabular-nums">
-                  {modalBreakdown.total} email(s) scanned &amp; categorized before adding to Trainer &amp; Vault ({modalBreakdown.includedCount} selected)
+                  All {modalBreakdown.total.toLocaleString()} email(s) are staged in your profile dataset ({modalBreakdown.includedCount.toLocaleString()} selected)
                 </p>
               </div>
               <button
@@ -2880,39 +2779,18 @@ export default function TrainerLab({
                   </div>
                 )}
               </div>
-
-              {/* Sync to Vault & Batch Auditor Option */}
-              <label className="flex items-center gap-2.5 p-3 bg-[#f8f9fa] border border-[#dadce0] rounded-xl text-xs text-[#202124] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={alsoSyncToOtherSections}
-                  onChange={e => setAlsoSyncToOtherSections(e.target.checked)}
-                  className="accent-[#1a73e8] cursor-pointer"
-                />
-                <span>
-                  Also save these uploaded emails to <strong>Personal Audit Stream</strong> &amp; <strong>Batch CSV Auditor</strong> so records stay saved across all testing sections.
-                </span>
-              </label>
             </div>
 
             {/* Modal Footer */}
             <div className="p-4 border-t border-[#dadce0] bg-[#f8f9fa] flex flex-wrap items-center justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => setPendingCsvModal(null)}
-                className="px-4 py-2 bg-white hover:bg-[#f1f3f4] text-[#3c4043] border border-[#dadce0] rounded-full text-xs font-medium transition cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
                 onClick={() => handleConfirmPendingCsvInsert(false)}
-                disabled={modalBreakdown.includedCount === 0}
-                className="px-4 py-2 bg-white hover:bg-[#e8f0fe] disabled:opacity-45 text-[#1a73e8] border border-[#dadce0] rounded-full text-xs font-medium transition flex items-center gap-1.5 cursor-pointer"
+                className="px-4 py-2 bg-white hover:bg-[#e8f0fe] text-[#1a73e8] border border-[#dadce0] rounded-full text-xs font-medium transition flex items-center gap-1.5 cursor-pointer"
                 id="confirm-csv-insert-btn"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>Insert {modalBreakdown.includedCount} Emails Only</span>
+                <span>Done ({modalBreakdown.includedCount.toLocaleString()} Staged)</span>
               </button>
               <button
                 type="button"
@@ -2922,7 +2800,7 @@ export default function TrainerLab({
                 id="confirm-csv-insert-and-train-btn"
               >
                 <Play className="w-3.5 h-3.5" />
-                <span>Insert {modalBreakdown.includedCount} &amp; Train Model Now</span>
+                <span>Train Model on {modalBreakdown.includedCount.toLocaleString()} Emails</span>
               </button>
             </div>
           </div>

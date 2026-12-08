@@ -487,7 +487,7 @@ End Forensic Dossier. CONFIDENTIAL. For immediate SOC retention.
             <h3 className="text-base font-medium text-[#202124]">Diagnostic Telemetry Directory (34 Metrics)</h3>
             <InfoButton
               title="Diagnostic Telemetry Directory"
-              description="Select any email in the right audit stream to inspect all 34 heuristic and technical alignment values. Click the info icon on any metric card for its definition."
+              description="Inspect all 34 heuristic and technical alignment values for your most recently scanned email. Click the info icon on any metric card for its definition."
               align="left"
             />
           </div>

@@ -177,7 +177,7 @@ export default function AboutSection({
               </li>
               <li className="flex items-start gap-2">
                 <CheckCircle2 className="w-4 h-4 text-[#1e8e3e] shrink-0 mt-0.5" />
-                <span><strong>Client-Side ML Training Studio:</strong> Ingests labeled CSV/JSON datasets or Audit Stream samples, optimizes weights locally over configurable epochs, and persists per-profile models without external APIs.</span>
+                <span><strong>Unified Software ML Training Studio:</strong> Ingests labeled CSV/JSON datasets and scanned emails, saves each user&apos;s dataset strictly to their own profile, and collectively trains the shared NeoAegis software model across contributors.</span>
               </li>
               <li className="flex items-start gap-2">
                 <CheckCircle2 className="w-4 h-4 text-[#1e8e3e] shrink-0 mt-0.5" />

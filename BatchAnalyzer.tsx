@@ -29,11 +29,14 @@ import {
   loadUserBatchReportMeta,
   loadUserBatchRows,
   loadUserTrainedModel,
+  loadUserTrainerSamples,
   mergeBatchRowsByKey,
+  mergeSamplesByKey,
   parseDatasetFileContentAsync,
   prepareModelVocabCache,
   saveUserBatchReportMeta,
   saveUserBatchRows,
+  saveUserTrainerSamples,
   syncUserWorkspaceToBackend
 } from './src/lib/localMlEngine';
 import {
@@ -46,6 +49,7 @@ import InfoButton from './src/components/InfoButton';
 interface BatchAnalyzerProps {
   currentUserUid?: string;
   onAddEmailRecords: (records: EmailRecord[]) => void;
+  onStageCsvToTrainer?: (samples: TrainingSample[]) => void;
   onSendBatchToTrainer?: (samples: TrainingSample[]) => void;
   onCollectiveModelSynced?: (model: TrainedModelArtifact | null, stats: CollectiveBackendStats | null) => void;
   activeModel?: TrainedModelArtifact | null;
@@ -168,6 +172,7 @@ function getTierBadgeStyle(tier: GranularThreatTier): string {
 export default function BatchAnalyzer({
   currentUserUid,
   onAddEmailRecords,
+  onStageCsvToTrainer,
   onSendBatchToTrainer,
   onCollectiveModelSynced,
   activeModel,
@@ -486,17 +491,21 @@ export default function BatchAnalyzer({
       };
       setBatchMeta(meta);
 
-      // 2. Persist immediately to local IndexedDB + chunked Backend Workspace
+      // 2. Stage all CSV emails into user's private Training Dataset + Batch Dataset & contribute to shared training
       let syncedStats: CollectiveBackendStats | null = null;
       let syncedModel: TrainedModelArtifact | null = scoringModel || null;
+      onStageCsvToTrainer?.(trainingSamples);
+
       if (currentUserUid) {
+        const mergedTrainerSamples = mergeSamplesByKey(trainingSamples, loadUserTrainerSamples(currentUserUid));
+        saveUserTrainerSamples(currentUserUid, mergedTrainerSamples);
         saveUserBatchRows(currentUserUid, nextAllRows);
         saveUserBatchReportMeta(currentUserUid, meta);
         const idToken = await getFirebaseIdTokenSafely();
 
         setUploadProgress({
           pct: 72,
-          stage: `Syncing ${trainingSamples.length.toLocaleString()} rows in chunks & training collective model...`
+          stage: `Staging ${trainingSamples.length.toLocaleString()} emails in dataset & training software model...`
         });
 
         const backendRes = await contributeSamplesToBackend(
@@ -509,14 +518,15 @@ export default function BatchAnalyzer({
             const subPct = 72 + Math.round((uploaded / Math.max(1, totalCount)) * 22);
             setUploadProgress({
               pct: Math.min(94, subPct),
-              stage: `Syncing chunk ${uploaded.toLocaleString()} / ${totalCount.toLocaleString()} to backend corpus...`
+              stage: `Syncing chunk ${uploaded.toLocaleString()} / ${totalCount.toLocaleString()} to shared training corpus...`
             });
           }
         );
 
         await syncUserWorkspaceToBackend(currentUserUid, idToken, {
           batchRows: nextAllRows,
-          batchMeta: meta
+          batchMeta: meta,
+          trainerSamples: mergedTrainerSamples
         });
 
         await saveUserDatasetEmailsBatch(
@@ -542,7 +552,7 @@ export default function BatchAnalyzer({
         }
       }
 
-      setUploadProgress({ pct: 98, stage: 'Updating personal audit vault...' });
+      setUploadProgress({ pct: 98, stage: 'Finalizing profile vault records...' });
       await new Promise(r => setTimeout(r, 0));
 
       const updatedRecords: EmailRecord[] = evaluatedBatch.map(pr => ({
@@ -575,7 +585,7 @@ export default function BatchAnalyzer({
         else catPhish++;
       }
       setUploadNotice(
-        `Uploaded "${file.name}" (${evaluatedBatch.length.toLocaleString()} emails): ${catLeg.toLocaleString()} Legitimate, ${catSpam.toLocaleString()} Spam, ${catPhish.toLocaleString()} Phishing. Saved privately to your Vault${syncedStats ? ` & synced to Collective Backend Model (${syncedStats.totalCombinedEmails.toLocaleString()} combined emails)` : ''}.`
+        `Uploaded "${file.name}" (${evaluatedBatch.length.toLocaleString()} emails): ${catLeg.toLocaleString()} Legitimate, ${catSpam.toLocaleString()} Spam, ${catPhish.toLocaleString()} Phishing. All ${evaluatedBatch.length.toLocaleString()} emails are staged in your Dataset (saved to your profile only)${syncedStats ? ` & contributed to shared software training (${syncedStats.totalCombinedEmails.toLocaleString()} combined emails)` : ''}.`
       );
     } catch (err: any) {
       setUploadNotice(err?.message || 'Failed to parse uploaded CSV file.');
@@ -647,10 +657,7 @@ export default function BatchAnalyzer({
     if (!activeModel || (activeModel.datasetSize === 0 && activeModel.vocabulary.length === 0)) {
       return 'Baseline Heuristics';
     }
-    if (activeModel.ownerUid === 'collective-backend') {
-      return `Collective Backend Model (${activeModel.datasetSize} combined msgs · ${(activeModel.evaluation.accuracy * 100).toFixed(1)}% Acc)`;
-    }
-    return `Personal Trained Model (${activeModel.datasetSize} msgs · ${(activeModel.evaluation.accuracy * 100).toFixed(1)}% Acc)`;
+    return `Trained Software Model (${activeModel.datasetSize} msgs · ${(activeModel.evaluation.accuracy * 100).toFixed(1)}% Acc)`;
   }, [activeModel]);
 
   return (
@@ -699,10 +706,10 @@ export default function BatchAnalyzer({
               type="button"
               onClick={handleStageUploadedToTrainer}
               className="px-3.5 py-2 bg-[#137333] hover:bg-[#0d652d] text-white rounded-full text-xs font-medium transition flex items-center gap-1.5 cursor-pointer"
-              title="Stage uploaded batch CSV emails into the ML Trainer"
+              title="Open staged CSV emails in Trainer"
             >
               <BrainCircuit className="h-3.5 w-3.5" />
-              <span>Send CSV to Trainer</span>
+              <span>Open Dataset in Trainer</span>
             </button>
           )}
 

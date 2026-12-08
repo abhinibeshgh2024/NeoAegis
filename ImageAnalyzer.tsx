@@ -268,7 +268,7 @@ export default function ImageAnalyzer({
       label: feedbackLabel,
       source: 'inspector'
     });
-    setActionBanner(`Logged visual scan "${activeSample.fileName}" to your Personal Audit Stream & Vault.`);
+    setActionBanner(`Logged visual scan "${activeSample.fileName}" to your Profile Vault.`);
   };
 
   const colorRiskPct = activeSample

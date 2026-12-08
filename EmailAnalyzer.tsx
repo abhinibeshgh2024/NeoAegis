@@ -490,12 +490,12 @@ export default function EmailAnalyzer({ onAnalyzeFinished, selectedEmail, active
             <Mail className="h-8 w-8 text-indigo-500 mx-auto" />
             <h4 className="text-sm font-medium text-slate-900">Ready for Email Assessment</h4>
             <p className="text-xs text-slate-600 max-w-sm mx-auto leading-relaxed">
-              Enter or paste an email&apos;s sender, subject, and body on the left—or select a saved message from your Personal Audit Stream—then click <strong className="text-slate-900">Scan Email &amp; Extract 34 Metrics</strong>.
+              Enter or paste an email&apos;s sender, subject, and body on the left, then click <strong className="text-slate-900">Scan Email &amp; Extract 34 Metrics</strong>.
             </p>
             <div className="text-[11px] font-mono text-indigo-700">
               Active Engine:{' '}
               {activeModel && (activeModel.datasetSize > 0 || activeModel.vocabulary.length > 0)
-                ? `${activeModel.ownerUid === 'collective-backend' ? 'Collective Backend Model' : 'Trained Personal Model'} (${activeModel.vocabularySize} tokens)`
+                ? `Trained Software Model (${activeModel.vocabularySize} tokens)`
                 : 'Baseline 34-Metric Heuristics'}
             </div>
           </div>

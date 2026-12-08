@@ -45,8 +45,6 @@ export {
 };
 export type { TrainingHyperparams };
 
-export type ModelSelectionMode = 'auto' | 'collective' | 'personal';
-
 export interface CollectiveBackendStats {
   totalCombinedEmails: number;
   contributorCount: number;
@@ -83,31 +81,6 @@ export function getActiveMlUserUid(): string | null {
 
 function getModelStorageKey(uid: string): string {
   return `neoaegis_trained_model_${uid}`;
-}
-
-function getModelModeStorageKey(uid: string): string {
-  return `neoaegis_model_mode_${uid}`;
-}
-
-export function getActiveModelPreference(uid?: string | null): ModelSelectionMode {
-  const targetUid = uid !== undefined ? uid : activeMlUserUid;
-  if (!targetUid || typeof window === 'undefined') return 'auto';
-  try {
-    const val = window.localStorage.getItem(getModelModeStorageKey(targetUid));
-    if (val === 'collective' || val === 'personal' || val === 'auto') return val;
-    return 'auto';
-  } catch {
-    return 'auto';
-  }
-}
-
-export function setActiveModelPreference(uid: string, mode: ModelSelectionMode): void {
-  if (!uid || typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(getModelModeStorageKey(uid), mode);
-  } catch {
-    // ignore storage errors
-  }
 }
 
 export function saveUserTrainedModel(uid: string, model: TrainedModelArtifact): void {
@@ -230,16 +203,13 @@ export function loadUserTrainedModel(uid?: string | null): TrainedModelArtifact 
   const personal = loadPersonalTrainedModel(targetUid);
   const collective = loadCollectiveBackendModelCache();
   const collectiveImg = loadCollectiveImageUnitCache();
-  const mode = getActiveModelPreference(targetUid);
 
   const pickImageUnit = (): TrainedImageModelArtifact | undefined => {
     const pImg = personal?.imageUnit;
-    if (mode === 'personal') return pImg || collectiveImg || undefined;
-    if (mode === 'collective') return collectiveImg || pImg || undefined;
     if (pImg && collectiveImg) {
       return collectiveImg.datasetSize >= pImg.datasetSize ? collectiveImg : pImg;
     }
-    return pImg || collectiveImg || undefined;
+    return collectiveImg || pImg || undefined;
   };
 
   const attachBestImageUnit = (base: TrainedModelArtifact | null): TrainedModelArtifact | null => {
@@ -296,24 +266,16 @@ export function loadUserTrainedModel(uid?: string | null): TrainedModelArtifact 
     };
   };
 
-  if (mode === 'personal') {
-    return attachBestImageUnit(personal || collective);
-  }
-  if (mode === 'collective') {
-    return attachBestImageUnit(collective || personal);
-  }
-
-  // 'auto': pick whichever has broader/newer trained text coverage while attaching best image unit
   if (personal && collective) {
     const personalHasText = personal.datasetSize > 0 || personal.vocabulary.length > 0;
     if (!personalHasText) return attachBestImageUnit(collective);
-    if (collective.datasetSize >= personal.datasetSize && collective.version >= personal.version) {
+    if (collective.datasetSize >= personal.datasetSize || collective.version >= personal.version) {
       return attachBestImageUnit(collective);
     }
     return attachBestImageUnit(personal);
   }
 
-  return attachBestImageUnit(personal || collective);
+  return attachBestImageUnit(collective || personal);
 }
 
 export function clearUserTrainedModel(uid: string): void {
