@@ -20,7 +20,7 @@ interface EmailAnalyzerProps {
   onSendToTrainer?: (sample: TrainingSample) => void;
 }
 
-export default function EmailAnalyzer({ onAnalyzeFinished, selectedEmail, activeModel, modelVersion = 0, onSendToTrainer }: EmailAnalyzerProps) {
+function EmailAnalyzer({ onAnalyzeFinished, selectedEmail, activeModel, modelVersion = 0, onSendToTrainer }: EmailAnalyzerProps) {
   // Config state
   const [subject, setSubject] = useState('');
   const [sender, setSender] = useState('');
@@ -35,7 +35,7 @@ export default function EmailAnalyzer({ onAnalyzeFinished, selectedEmail, active
   const [trainerFeedbackLabel, setTrainerFeedbackLabel] = useState<EmailLabel>('phishing');
   const [trainerSentBanner, setTrainerSentBanner] = useState<string | null>(null);
 
-  // Initialize form strictly from selected record (starts blank when none selected)
+  // Sync form from selected record
   useEffect(() => {
     if (selectedEmail) {
       setSubject(selectedEmail.subject);
@@ -47,10 +47,6 @@ export default function EmailAnalyzer({ onAnalyzeFinished, selectedEmail, active
       if (selectedEmail.groundTruthLabel) {
         setTrainerFeedbackLabel(selectedEmail.groundTruthLabel);
       }
-
-      const res = analyzeEmailWithModel(selectedEmail.subject, selectedEmail.body, selectedEmail.rawHeaders, selectedEmail.sender);
-      setMetrics(res.metrics);
-      setModelPrediction(res.modelPrediction);
     } else {
       setSubject('');
       setSender('');
@@ -63,20 +59,31 @@ export default function EmailAnalyzer({ onAnalyzeFinished, selectedEmail, active
     }
   }, [selectedEmail]);
 
-  // Re-evaluate immediately when user trains, imports, or collective backend model updates
+  // Single unified evaluation pass when selected email or active model updates
   useEffect(() => {
-    if (!subject && !body) return;
-    const cleanHeaders = headers || `From: ${sender}\nTo: ${recipient}\nSubject: ${subject}\nDKIM: Pass\nSPF: Pass`;
-    const res = analyzeEmailWithModel(subject, body, cleanHeaders, sender);
-    setMetrics(res.metrics);
-    setModelPrediction(res.modelPrediction);
-  }, [modelVersion, activeModel]);
+    if (selectedEmail) {
+      const res = analyzeEmailWithModel(
+        selectedEmail.subject,
+        selectedEmail.body,
+        selectedEmail.rawHeaders,
+        selectedEmail.sender,
+        activeModel
+      );
+      setMetrics(res.metrics);
+      setModelPrediction(res.modelPrediction);
+    } else if (subject || body) {
+      const cleanHeaders = headers || `From: ${sender}\nTo: ${recipient}\nSubject: ${subject}\nDKIM: Pass\nSPF: Pass`;
+      const res = analyzeEmailWithModel(subject, body, cleanHeaders, sender, activeModel);
+      setMetrics(res.metrics);
+      setModelPrediction(res.modelPrediction);
+    }
+  }, [selectedEmail, modelVersion, activeModel]);
 
   // Handle live analysis
   const handleAnalyze = () => {
     if (!subject.trim() && !body.trim()) return;
     const cleanHeaders = headers || `From: ${sender}\nTo: ${recipient}\nSubject: ${subject}\nDKIM: Pass\nSPF: Pass`;
-    const res = analyzeEmailWithModel(subject, body, cleanHeaders, sender);
+    const res = analyzeEmailWithModel(subject, body, cleanHeaders, sender, activeModel);
     setMetrics(res.metrics);
     setModelPrediction(res.modelPrediction);
 
@@ -521,3 +528,5 @@ export default function EmailAnalyzer({ onAnalyzeFinished, selectedEmail, active
     </div>
   );
 }
+
+export default React.memo(EmailAnalyzer);

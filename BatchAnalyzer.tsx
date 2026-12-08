@@ -73,6 +73,7 @@ export interface PersistedBatchRow {
   spf: 'Pass' | 'Fail' | 'None';
   dkim: 'Pass' | 'Fail' | 'None';
   source?: 'csv_upload' | 'trainer_sync';
+  scoredModelVersion?: number;
   metrics: ReturnType<typeof analyzeEmailWithModel>['metrics'];
   topContributors?: { feature: string; contribution: number }[];
 }
@@ -147,6 +148,7 @@ function evaluateBatchRow(
     spf: res.metrics.spfStatus,
     dkim: res.metrics.dkimStatus,
     source: normalizedSource,
+    scoredModelVersion: modelOverride?.version || 0,
     metrics: res.metrics,
     topContributors: res.modelPrediction?.topContributors
   };
@@ -169,7 +171,7 @@ function getTierBadgeStyle(tier: GranularThreatTier): string {
   }
 }
 
-export default function BatchAnalyzer({
+function BatchAnalyzer({
   currentUserUid,
   onAddEmailRecords,
   onStageCsvToTrainer,
@@ -181,12 +183,38 @@ export default function BatchAnalyzer({
 }: BatchAnalyzerProps) {
   const buildInitialRows = (uid?: string): PersistedBatchRow[] => {
     const saved = uid ? loadUserBatchRows(uid) : null;
-    if (saved && saved.length > 0) {
-      const model = activeModel !== undefined ? activeModel : loadUserTrainedModel(uid);
+    if (!saved || saved.length === 0) return [];
+    // Fast mount path: for large datasets (>400 rows), preserve existing scored rows or hydrate lightweight placeholders
+    // and let the cooperative async effect score any uncached/stale rows without freezing tab open.
+    const model = activeModel !== undefined ? activeModel : loadUserTrainedModel(uid);
+    if (saved.length <= 400) {
       const vocabMap = prepareModelVocabCache(model);
       return saved.map(r => (r.metrics && r.predictedLabel ? r : evaluateBatchRow(r, model, vocabMap)));
     }
-    return [];
+    return saved.map(r => {
+      if (r.metrics && r.predictedLabel) return r;
+      const actualLabel: EmailLabel = r.actualLabel || (r.actual === 'ham' ? 'legitimate' : 'spam');
+      const actual: 'spam' | 'ham' = actualLabel === 'legitimate' ? 'ham' : 'spam';
+      return {
+        id: r.id,
+        subject: r.subject || '(No Subject)',
+        sender: r.sender || 'unknown@sender.org',
+        body: r.body || '',
+        rawHeaders: r.rawHeaders,
+        actual,
+        actualLabel,
+        granularTier: r.granularTier || (actualLabel === 'legitimate' ? 'complete_legitimate' : actualLabel === 'phishing' ? 'phishing' : 'spam'),
+        predicted: actual,
+        predictedLabel: actualLabel,
+        score: r.score ?? (actual === 'spam' ? 75 : 10),
+        phishingLikelihood: r.phishingLikelihood ?? (actualLabel === 'phishing' ? 80 : 10),
+        spf: r.spf || 'Pass',
+        dkim: r.dkim || 'Pass',
+        source: r.source === 'trainer_sync' ? 'trainer_sync' : 'csv_upload',
+        scoredModelVersion: -1,
+        metrics: r.metrics
+      } as PersistedBatchRow;
+    });
   };
 
   const [emails, setEmails] = useState<PersistedBatchRow[]>(() => buildInitialRows(currentUserUid));
@@ -245,46 +273,59 @@ export default function BatchAnalyzer({
     return () => clearTimeout(timer);
   }, [emails, currentUserUid]);
 
-  // Cooperative chunked rescore when model updates so 50k rows never freeze UI thread
-  const lastScoredModelSigRef = useRef<string>('');
+  // Cooperative chunked rescore ONLY when model updates or rows lack current-version scores
+  const initialSig = `${modelVersion}:${activeModel?.version || 0}`;
+  const lastScoredModelSigRef = useRef<string>(initialSig);
   useEffect(() => {
-    const sig = `${modelVersion}:${activeModel?.version || 0}`;
-    if (lastScoredModelSigRef.current === sig) return;
+    const targetModelVer = activeModel?.version || 0;
+    const sig = `${modelVersion}:${targetModelVer}`;
+    const hasUnscoredRows = emails.some(
+      r => !r.metrics || !r.predictedLabel || r.scoredModelVersion === -1 || (r.scoredModelVersion !== undefined && r.scoredModelVersion !== targetModelVer)
+    );
+    if (lastScoredModelSigRef.current === sig && !hasUnscoredRows) return;
     lastScoredModelSigRef.current = sig;
+    if (emails.length === 0) return;
 
     let cancelled = false;
     const runRescore = async () => {
       const modelToUse = activeModel !== undefined ? activeModel : loadUserTrainedModel(currentUserUid);
       const vocabMap = prepareModelVocabCache(modelToUse);
-      setEmails(prev => {
-        if (prev.length === 0) return prev;
-        if (prev.length <= 800) {
-          return prev.map(r => evaluateBatchRow(r, modelToUse, vocabMap));
+      if (emails.length <= 800) {
+        if (!cancelled) {
+          setEmails(prev =>
+            prev.map(r =>
+              r.metrics && r.predictedLabel && r.scoredModelVersion === targetModelVer
+                ? r
+                : evaluateBatchRow(r, modelToUse, vocabMap)
+            )
+          );
         }
-        // For huge 50k datasets, schedule cooperative chunked rescore right after return
-        setTimeout(async () => {
-          const snapshot = prev;
-          const rescored: PersistedBatchRow[] = new Array(snapshot.length);
-          const CHUNK = 1200;
-          for (let i = 0; i < snapshot.length; i++) {
-            if (cancelled) return;
-            rescored[i] = evaluateBatchRow(snapshot[i], modelToUse, vocabMap);
-            if (i > 0 && i % CHUNK === 0) {
-              await new Promise(r => setTimeout(r, 0));
-            }
-          }
-          if (!cancelled) {
-            setEmails(rescored);
-          }
-        }, 0);
-        return prev;
-      });
+        return;
+      }
+
+      const snapshot = emails;
+      const rescored: PersistedBatchRow[] = new Array(snapshot.length);
+      const CHUNK = 1200;
+      for (let i = 0; i < snapshot.length; i++) {
+        if (cancelled) return;
+        const r = snapshot[i];
+        rescored[i] =
+          r.metrics && r.predictedLabel && r.scoredModelVersion === targetModelVer
+            ? r
+            : evaluateBatchRow(r, modelToUse, vocabMap);
+        if (i > 0 && i % CHUNK === 0) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+      if (!cancelled) {
+        setEmails(rescored);
+      }
     };
     void runRescore();
     return () => {
       cancelled = true;
     };
-  }, [modelVersion, activeModel, currentUserUid]);
+  }, [modelVersion, activeModel, currentUserUid, emails.length]);
 
   const [sortField, setSortField] = useState<'subject' | 'score' | 'id'>('score');
   const [sortAsc, setSortAsc] = useState(false);
@@ -312,8 +353,11 @@ export default function BatchAnalyzer({
     return { byPredictedClass, byActualClass, byTier };
   }, [emails]);
 
-  // Filtered emails for Each-by-Each Inspector (driven by clickable Category & Tier Report cards)
+  // Filtered emails for Each-by-Each Inspector (zero allocation when filters are 'all')
   const reportFilteredEmails = useMemo(() => {
+    if (reportCategoryFilter === 'all' && reportTierFilter === 'all') {
+      return emails;
+    }
     return emails.filter(row => {
       if (reportCategoryFilter !== 'all' && row.predictedLabel !== reportCategoryFilter) return false;
       if (reportTierFilter !== 'all' && row.granularTier !== reportTierFilter) return false;
@@ -329,11 +373,32 @@ export default function BatchAnalyzer({
 
   const activeInspectedEmail = reportFilteredEmails[inspectorIndex] || null;
 
-  // Real confusion matrix elements computed over active batch rows
-  const tp = emails.filter(e => e.actual === 'spam' && e.predicted === 'spam').length;
-  const tn = emails.filter(e => e.actual === 'ham' && e.predicted === 'ham').length;
-  const fp = emails.filter(e => e.actual === 'ham' && e.predicted === 'spam').length;
-  const fn = emails.filter(e => e.actual === 'spam' && e.predicted === 'ham').length;
+  // Single-pass confusion matrix & filter counts (replaces 6 separate O(N) filters per render)
+  const { tp, tn, fp, fn, predictedSpamCount, predictedHamCount } = useMemo(() => {
+    let tpCount = 0;
+    let tnCount = 0;
+    let fpCount = 0;
+    let fnCount = 0;
+    let spamPred = 0;
+    let hamPred = 0;
+    for (let i = 0; i < emails.length; i++) {
+      const e = emails[i];
+      if (e.predicted === 'spam') spamPred++;
+      else hamPred++;
+      if (e.actual === 'spam' && e.predicted === 'spam') tpCount++;
+      else if (e.actual === 'ham' && e.predicted === 'ham') tnCount++;
+      else if (e.actual === 'ham' && e.predicted === 'spam') fpCount++;
+      else fnCount++;
+    }
+    return {
+      tp: tpCount,
+      tn: tnCount,
+      fp: fpCount,
+      fn: fnCount,
+      predictedSpamCount: spamPred,
+      predictedHamCount: hamPred
+    };
+  }, [emails]);
 
   const total = emails.length;
   const accuracy = total > 0 ? Number((((tp + tn) / total) * 100).toFixed(1)) : 0;
@@ -351,19 +416,23 @@ export default function BatchAnalyzer({
   };
 
   const sortedEmails = useMemo(() => {
+    if (emails.length <= 1) return emails;
     return [...emails].sort((a, b) => {
       const valA = a[sortField];
       const valB = b[sortField];
       if (typeof valA === 'string' && typeof valB === 'string') {
-        return sortAsc ? valA.localeCompare(valB) : valB.localeCompare(valA);
+        const lA = valA.toLowerCase();
+        const lB = valB.toLowerCase();
+        if (lA === lB) return 0;
+        return sortAsc ? (lA < lB ? -1 : 1) : (lA > lB ? -1 : 1);
       }
       return sortAsc ? Number(valA) - Number(valB) : Number(valB) - Number(valA);
     });
   }, [emails, sortField, sortAsc]);
 
   const filteredEmails = useMemo(() => {
+    if (filterType === 'all') return sortedEmails;
     return sortedEmails.filter(e => {
-      if (filterType === 'all') return true;
       if (filterType === 'spam') return e.predicted === 'spam';
       if (filterType === 'ham') return e.predicted === 'ham';
       if (filterType === 'fp') return e.actual === 'ham' && e.predicted === 'spam';
@@ -1188,12 +1257,12 @@ export default function BatchAnalyzer({
                 <button
                   onClick={() => setFilterType('spam')}
                   className={`px-3 py-1.5 rounded-full font-medium transition cursor-pointer ${filterType === 'spam' ? 'bg-[#fce8e6] text-[#c5221f]' : 'text-[#5f6368] hover:text-[#202124]'}`}>
-                  Threat ({emails.filter(e => e.predicted === 'spam').length})
+                  Threat ({predictedSpamCount})
                 </button>
                 <button
                   onClick={() => setFilterType('ham')}
                   className={`px-3 py-1.5 rounded-full font-medium transition cursor-pointer ${filterType === 'ham' ? 'bg-[#e6f4ea] text-[#137333]' : 'text-[#5f6368] hover:text-[#202124]'}`}>
-                  Clean ({emails.filter(e => e.predicted === 'ham').length})
+                  Clean ({predictedHamCount})
                 </button>
                 <button
                   onClick={() => setFilterType('fp')}
@@ -1396,3 +1465,5 @@ export default function BatchAnalyzer({
     </div>
   );
 }
+
+export default React.memo(BatchAnalyzer);

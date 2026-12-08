@@ -30,13 +30,13 @@ import {
 } from 'lucide-react';
 import { EmailRecord } from '../../types';
 import InfoButton from './InfoButton';
+import WorkingDurationLabel from './WorkingDurationLabel';
 
 interface UserProfileProps {
   selectedEmail: EmailRecord | null;
   scannedEmailsList: EmailRecord[];
   onTriggerRefresh?: () => void;
   initialAuthMode?: 'login' | 'signup';
-  workingSeconds?: number;
   emailsParsedCount?: number;
 }
 
@@ -52,7 +52,7 @@ const FEATURE_LABELS = [
   'Hidden Text Stuffing'
 ];
 
-export default function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initialAuthMode, workingSeconds = 0, emailsParsedCount = 0 }: UserProfileProps) {
+function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initialAuthMode, emailsParsedCount = 0 }: UserProfileProps) {
   const [user, setUser] = useState<EnclaveUser | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -278,12 +278,13 @@ export default function UserProfile({ selectedEmail, scannedEmailsList, onTrigge
 
     setActiveVector(v);
 
-    // 2. Compute Cosine Similarity against scanned historical database emails
+    // 2. Compute Cosine Similarity against recent scanned historical database emails (bounded for 50k+ vaults)
     if (scannedEmailsList.length === 0) return;
 
     const matches: { email: any; similarity: number; cluster: string }[] = [];
+    const comparisonSlice = scannedEmailsList.slice(0, 300);
 
-    scannedEmailsList.forEach(histMail => {
+    comparisonSlice.forEach(histMail => {
       // Create comparison vector for historical email
       const hCombined = (histMail.subject + ' ' + histMail.body).toLowerCase();
       const hV = [
@@ -603,7 +604,7 @@ export default function UserProfile({ selectedEmail, scannedEmailsList, onTrigge
                 </div>
                 <div className="bg-[#f8f9fa] border border-[#dadce0] p-3 rounded-xl text-left">
                   <span className="text-[10px] text-[#5f6368] block font-medium">Working Hours</span>
-                  <span className="text-base font-medium text-[#137333] font-mono">{formatWorkingDuration(workingSeconds)}</span>
+                  <WorkingDurationLabel uid={user?.uid} className="text-base font-medium text-[#137333] font-mono" />
                 </div>
                 <div className="bg-[#f8f9fa] border border-[#dadce0] p-3 rounded-xl text-left">
                   <span className="text-[10px] text-[#5f6368] block font-medium">Emails Parsed</span>
@@ -775,7 +776,7 @@ export default function UserProfile({ selectedEmail, scannedEmailsList, onTrigge
                 <p className="text-xs text-[#5f6368] text-center py-6">No exports logged yet.</p>
               ) : (
                 <div className="space-y-2 max-h-[220px] overflow-y-auto no-scrollbar">
-                  {userExports.map((exp) => (
+                  {userExports.slice(0, 100).map((exp) => (
                     <div key={exp.id} className="bg-[#f8f9fa] border border-[#dadce0] p-2.5 rounded-xl flex items-center justify-between text-xs">
                       <div className="space-y-0.5 text-left truncate flex-1 pr-3">
                         <div className="flex items-center space-x-1.5">
@@ -799,3 +800,5 @@ export default function UserProfile({ selectedEmail, scannedEmailsList, onTrigge
     </div>
   );
 }
+
+export default React.memo(UserProfile);

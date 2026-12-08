@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, 
   RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, Legend, AreaChart, Area
@@ -16,6 +16,7 @@ import {
 import { EmailRecord, SpamMetrics, TrainedModelArtifact } from './types';
 import { logExportToEnclaveProfile } from './src/lib/firebase';
 import InfoButton from './src/components/InfoButton';
+import WorkingDurationLabel from './src/components/WorkingDurationLabel';
 
 interface DashboardProps {
   records: EmailRecord[];
@@ -29,39 +30,47 @@ interface DashboardProps {
   activeModel?: TrainedModelArtifact | null;
 }
 
-export default function Dashboard({
+function Dashboard({
   records,
   selectedEmail,
   onSelectEmail,
   currentUserUid,
   savedDataCount = 0,
   emailsParsedCount = 0,
-  formattedWorkingDuration = '00h 00m 00s',
   onExportLogged,
   activeModel
 }: DashboardProps) {
   const [activeMetricTab, setActiveMetricTab] = useState<'all' | 'critical' | 'technical'>('all');
 
-  // Overall calculations
-  const totalAnalyzed = records.length;
-  const spamCount = records.filter(r => r.isSpam).length;
-  const avgSpamScore = totalAnalyzed > 0 
-    ? Math.round(records.reduce((acc, r) => acc + r.metrics.spamScore, 0) / totalAnalyzed) 
-    : 0;
-  const avgPhishingScore = totalAnalyzed > 0 
-    ? Math.round(records.reduce((acc, r) => acc + r.metrics.phishingLikelihood, 0) / totalAnalyzed) 
-    : 0;
-  const avgDefense = totalAnalyzed > 0 
-    ? Math.round(records.reduce((acc, r) => acc + r.metrics.defenseRating, 0) / totalAnalyzed) 
-    : 0;
-
-  // Recharts chart data (bounded to latest 60 items so 50,000-row vaults never lag SVG charts)
-  const aggregateScoreData = records.slice(0, 60).map(r => ({
-    name: r.subject.substring(0, 20) + '...',
-    'Spam Score': r.metrics.spamScore,
-    'Phishing Likelihood': r.metrics.phishingLikelihood,
-    'Defense Rating': r.metrics.defenseRating,
-  }));
+  // Single-pass memoized summary over records (safe for 50,000+ records)
+  const { totalAnalyzed, spamCount, avgSpamScore, avgPhishingScore, avgDefense, aggregateScoreData } = useMemo(() => {
+    const total = records.length;
+    let spam = 0;
+    let sumSpam = 0;
+    let sumPhish = 0;
+    let sumDef = 0;
+    for (let i = 0; i < total; i++) {
+      const r = records[i];
+      if (r.isSpam) spam++;
+      sumSpam += r.metrics.spamScore;
+      sumPhish += r.metrics.phishingLikelihood;
+      sumDef += r.metrics.defenseRating;
+    }
+    const chartData = records.slice(0, 60).map(r => ({
+      name: r.subject.substring(0, 20) + '...',
+      'Spam Score': r.metrics.spamScore,
+      'Phishing Likelihood': r.metrics.phishingLikelihood,
+      'Defense Rating': r.metrics.defenseRating,
+    }));
+    return {
+      totalAnalyzed: total,
+      spamCount: spam,
+      avgSpamScore: total > 0 ? Math.round(sumSpam / total) : 0,
+      avgPhishingScore: total > 0 ? Math.round(sumPhish / total) : 0,
+      avgDefense: total > 0 ? Math.round(sumDef / total) : 0,
+      aggregateScoreData: chartData
+    };
+  }, [records]);
 
   // Target current metrics (all zeroed cleanly when user has no scanned/uploaded emails yet)
   const activeMetrics: SpamMetrics = selectedEmail?.metrics || records[0]?.metrics || {
@@ -374,7 +383,7 @@ End Forensic Dossier. CONFIDENTIAL. For immediate SOC retention.
           </span>
           <p className="text-xs text-[#5f6368] font-medium mb-1">Working Hours Duration</p>
           <div className="flex items-baseline space-x-2">
-            <span className="text-xl font-semibold text-[#1e8e3e] font-mono">{formattedWorkingDuration}</span>
+            <WorkingDurationLabel uid={currentUserUid} className="text-xl font-semibold text-[#1e8e3e] font-mono" />
           </div>
           <div className="mt-3 flex items-center space-x-1.5 text-[11px] text-[#1e8e3e] font-medium">
             <Clock className="h-3.5 w-3.5" />
@@ -550,3 +559,5 @@ End Forensic Dossier. CONFIDENTIAL. For immediate SOC retention.
     </div>
   );
 }
+
+export default React.memo(Dashboard);

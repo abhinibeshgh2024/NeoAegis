@@ -16,7 +16,7 @@ interface ChatAssistantProps {
   onSearchQuery?: (q: string) => void;
 }
 
-export default function ChatAssistant({ onSearchQuery }: ChatAssistantProps) {
+function ChatAssistant({ onSearchQuery }: ChatAssistantProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'msg-init',
@@ -266,3 +266,5 @@ export default function ChatAssistant({ onSearchQuery }: ChatAssistantProps) {
     </div>
   );
 }
+
+export default React.memo(ChatAssistant);

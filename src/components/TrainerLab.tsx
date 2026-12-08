@@ -114,7 +114,7 @@ function getTierBadgeClasses(tier: GranularThreatTier): string {
   }
 }
 
-export default function TrainerLab({
+function TrainerLab({
   currentUserUid,
   activeModel,
   onModelUpdated,
@@ -296,53 +296,48 @@ export default function TrainerLab({
   );
   const activeImageUnit = activeModel?.imageUnit || null;
 
-  // Text class counts & provenance (user uploads/imports/manual vs starter)
-  const classCounts = useMemo(() => {
+  // Text class counts & provenance in a single O(N) pass (safe for 50k+ samples)
+  const { classCounts, textProvenance } = useMemo(() => {
     const counts = { legitimate: 0, spam: 0, phishing: 0 };
-    samples.forEach(s => {
-      counts[s.label]++;
-    });
-    return counts;
-  }, [samples]);
-
-  const textProvenance = useMemo(() => {
     let custom = 0;
     let starter = 0;
-    samples.forEach(s => {
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      counts[s.label]++;
       if (s.source === 'starter') starter++;
       else custom++;
-    });
-    return { custom, starter };
+    }
+    return { classCounts: counts, textProvenance: { custom, starter } };
   }, [samples]);
 
-  // Image class counts & provenance
-  const imageClassCounts = useMemo(() => {
+  // Image class counts & provenance in a single pass
+  const { imageClassCounts, imageProvenance } = useMemo(() => {
     const counts = { legitimate: 0, spam: 0, phishing: 0 };
-    imageSamples.forEach(s => {
-      counts[s.label]++;
-    });
-    return counts;
-  }, [imageSamples]);
-
-  const imageProvenance = useMemo(() => {
     let custom = 0;
     let starter = 0;
-    imageSamples.forEach(s => {
+    for (let i = 0; i < imageSamples.length; i++) {
+      const s = imageSamples[i];
+      counts[s.label]++;
       if (s.source === 'starter') starter++;
       else custom++;
-    });
-    return { custom, starter };
+    }
+    return { imageClassCounts: counts, imageProvenance: { custom, starter } };
   }, [imageSamples]);
 
-  // Filtered text table rows (supports both base label filter & granular tier filter)
+  // Filtered text table rows (fast-path zero allocation when all filters default; skips tier classification unless tierFilter is active)
   const filteredSamples = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    if (labelFilter === 'all' && tierFilter === 'all' && !q) {
+      return samples;
+    }
     return samples.filter(s => {
       if (labelFilter !== 'all' && s.label !== labelFilter) return false;
-      const tier =
-        s.granularTier ||
-        classifyGranularEmailTier(s.subject, s.body, s.sender, s.rawHeaders || '', s.label).granularTier;
-      if (tierFilter !== 'all' && tier !== tierFilter) return false;
+      if (tierFilter !== 'all') {
+        const tier =
+          s.granularTier ||
+          classifyGranularEmailTier(s.subject, s.body, s.sender, s.rawHeaders || '', s.label).granularTier;
+        if (tier !== tierFilter) return false;
+      }
       if (!q) return true;
       return (
         s.subject.toLowerCase().includes(q) ||
@@ -355,6 +350,7 @@ export default function TrainerLab({
   // Filtered image rows
   const filteredImageSamples = useMemo(() => {
     const q = imageSearch.trim().toLowerCase();
+    if (imageFilter === 'all' && !q) return imageSamples;
     return imageSamples.filter(s => {
       if (imageFilter !== 'all' && s.label !== imageFilter) return false;
       if (!q) return true;
@@ -2920,3 +2916,5 @@ export default function TrainerLab({
     </div>
   );
 }
+
+export default React.memo(TrainerLab);

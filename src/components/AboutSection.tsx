@@ -8,6 +8,7 @@ import {
   Shield, Lock, Cpu, BrainCircuit, Eye,
   CheckCircle2, Sparkles, Database, Clock, Mail, Layers, Network
 } from 'lucide-react';
+import WorkingDurationLabel from './WorkingDurationLabel';
 
 /**
  * Dedicated Vector Emblem Symbol for NeoAegis
@@ -79,14 +80,14 @@ export function NeoAegisSymbol({
 interface AboutSectionProps {
   savedDataCount?: number;
   emailsParsedCount?: number;
-  formattedWorkingDuration?: string;
+  currentUserUid?: string | null;
   userEmail?: string | null;
 }
 
-export default function AboutSection({
+function AboutSection({
   savedDataCount = 0,
   emailsParsedCount = 0,
-  formattedWorkingDuration = '00h 00m 00s',
+  currentUserUid,
   userEmail
 }: AboutSectionProps) {
   return (
@@ -133,7 +134,7 @@ export default function AboutSection({
           </div>
           <div>
             <span className="text-[11px] font-medium text-[#5f6368] block">Working Hours Duration</span>
-            <span className="text-lg font-semibold text-[#202124] font-mono">{formattedWorkingDuration}</span>
+            <WorkingDurationLabel uid={currentUserUid} className="text-lg font-semibold text-[#202124] font-mono" />
             <span className="text-[10px] text-[#5f6368] block">Active analyst session timer</span>
           </div>
         </div>
@@ -272,3 +273,5 @@ export default function AboutSection({
     </div>
   );
 }
+
+export default React.memo(AboutSection);

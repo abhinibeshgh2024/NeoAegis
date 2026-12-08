@@ -42,7 +42,7 @@ interface ImageAnalyzerProps {
   onRecordImageAssessment?: (sample: ImageTrainingSample, options?: { isNewUpload?: boolean }) => void;
 }
 
-export default function ImageAnalyzer({
+function ImageAnalyzer({
   currentUserUid,
   syncTick = 0,
   activeModel,
@@ -674,3 +674,5 @@ export default function ImageAnalyzer({
     </div>
   );
 }
+
+export default React.memo(ImageAnalyzer);

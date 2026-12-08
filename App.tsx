@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { 
   LayoutDashboard, Mail, Image, FileSpreadsheet, BrainCircuit, Bot, Gauge,
   ShieldCheck, Activity, Sparkles, Clock, AlertTriangle, 
@@ -30,9 +30,7 @@ import {
   saveEnclaveEmailsBatch,
   saveUserDatasetEmailsBatch,
   getUserPortalStats,
-  incrementUserEmailsParsed,
-  incrementUserWorkingSeconds,
-  formatWorkingDuration
+  incrementUserEmailsParsed
 } from './src/lib/firebase';
 import {
   CollectiveBackendStats,
@@ -73,6 +71,7 @@ import TrainerLab from './src/components/TrainerLab';
 import UserProfile from './src/components/UserProfile';
 import AboutSection, { NeoAegisSymbol } from './src/components/AboutSection';
 import InfoButton from './src/components/InfoButton';
+import WorkingDurationLabel, { setWorkingDurationUid } from './src/components/WorkingDurationLabel';
 import { analyzeEmailWithModel } from './spamEngine';
 import { EmailRecord, TrainedModelArtifact, TrainingSample, ImageTrainingSample } from './types';
 
@@ -80,7 +79,18 @@ type PortalTab = 'dashboard' | 'email' | 'image' | 'batch' | 'rag' | 'metrics' |
 
 export default function App() {
   const [currentTab, setCurrentTab] = useState<PortalTab>('dashboard');
+  const [visitedTabs, setVisitedTabs] = useState<Set<PortalTab>>(() => new Set(['dashboard']));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const navigateTab = useCallback((tab: PortalTab) => {
+    setVisitedTabs(prev => {
+      if (prev.has(tab)) return prev;
+      const next = new Set(prev);
+      next.add(tab);
+      return next;
+    });
+    setCurrentTab(tab);
+  }, []);
   const [showGatewayAbout, setShowGatewayAbout] = useState(false);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -127,7 +137,6 @@ export default function App() {
   const [selectedEmail, setSelectedEmail] = useState<EmailRecord | null>(null);
   const [savedDataCount, setSavedDataCount] = useState<number>(0);
   const [emailsParsedCount, setEmailsParsedCount] = useState<number>(0);
-  const [workingSeconds, setWorkingSeconds] = useState<number>(0);
   const [activeModel, setActiveModel] = useState<TrainedModelArtifact | null>(null);
   const [collectiveStats, setCollectiveStats] = useState<CollectiveBackendStats | null>(null);
   const [modelVersion, setModelVersion] = useState<number>(0);
@@ -136,10 +145,17 @@ export default function App() {
   const [preferredTrainerUnit, setPreferredTrainerUnit] = useState<'text' | 'image'>('text');
   const [vaultSyncTick, setVaultSyncTick] = useState<number>(0);
 
+  const currentUserRef = useRef<EnclaveUser | null>(currentUser);
+  currentUserRef.current = currentUser;
+  const activeModelRef = useRef<TrainedModelArtifact | null>(activeModel);
+  activeModelRef.current = activeModel;
+  const emailsLengthRef = useRef<number>(emails.length);
+  emailsLengthRef.current = emails.length;
+
   // Load strict per-user isolated records, private uploaded datasets & collective backend model
-  const syncUserIsolatedVault = async (uid: string) => {
+  const syncUserIsolatedVault = useCallback(async (uid: string) => {
     const stats = getUserPortalStats(uid);
-    setWorkingSeconds(stats.workingSeconds);
+    setWorkingDurationUid(uid);
 
     // 1. Hydrate large local IndexedDB datasets + fetch collective model + backend private workspace
     await hydrateUserLargeDatasetsFromIdb(uid);
@@ -330,7 +346,7 @@ export default function App() {
       Math.max(stats.emailsParsedCount, reconstructedRecords.length + uniqueImgCount)
     );
     setVaultSyncTick(t => t + 1);
-  };
+  }, []);
 
   useEffect(() => {
     const unsubscribe = subscribeToAuthSession((u) => {
@@ -340,12 +356,16 @@ export default function App() {
         setAuthMenuOpen(false);
         setHeaderAuthError('');
         setActiveMlUserUid(u.uid);
+        setWorkingDurationUid(u.uid);
         setActiveModel(loadUserTrainedModel(u.uid));
         setModelVersion(v => v + 1);
+        setVisitedTabs(new Set(['dashboard']));
+        setCurrentTab('dashboard');
         syncUserIsolatedVault(u.uid);
       } else {
-        // Strict isolation: clear all user data and active model immediately on sign-out
+        // Strict isolation: clear all user data, mounted tabs, and active model immediately on sign-out
         setActiveMlUserUid(null);
+        setWorkingDurationUid(null);
         setActiveModel(null);
         setCollectiveStats(null);
         setModelVersion(v => v + 1);
@@ -353,17 +373,21 @@ export default function App() {
         setSelectedEmail(null);
         setSavedDataCount(0);
         setEmailsParsedCount(0);
-        setWorkingSeconds(0);
         setIncomingEmailSamples([]);
         setIncomingImageSamples([]);
         setVaultSyncTick(0);
+        setVisitedTabs(new Set(['dashboard']));
+        setCurrentTab('dashboard');
       }
     });
-    return unsubscribe;
-  }, []);
+    return () => {
+      unsubscribe();
+      setWorkingDurationUid(null);
+    };
+  }, [syncUserIsolatedVault]);
 
   // Re-score vault emails cleanly (cooperative chunks if > 500 emails so UI stays at 60fps)
-  const handleModelUpdated = (nextModel: TrainedModelArtifact | null) => {
+  const handleModelUpdated = useCallback((nextModel: TrainedModelArtifact | null) => {
     setActiveModel(nextModel);
     setModelVersion(v => v + 1);
     const vocabCache = prepareModelVocabCache(nextModel);
@@ -410,28 +434,18 @@ export default function App() {
       }, 0);
       return prev;
     });
-  };
+  }, []);
 
-  const handleCollectiveModelSynced = (
+  const handleCollectiveModelSynced = useCallback((
     collectiveModel: TrainedModelArtifact | null,
     stats: CollectiveBackendStats | null
   ) => {
     if (stats) {
       setCollectiveStats(stats);
     }
-    const resolved = loadUserTrainedModel(currentUser?.uid) || collectiveModel;
+    const resolved = loadUserTrainedModel(currentUserRef.current?.uid) || collectiveModel;
     handleModelUpdated(resolved);
-  };
-
-  // Per-user Working Hours Duration live tracker (increments every second while logged in)
-  useEffect(() => {
-    if (!currentUser) return;
-    const timer = setInterval(() => {
-      const updated = incrementUserWorkingSeconds(currentUser.uid, 1);
-      setWorkingSeconds(updated.workingSeconds);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [currentUser]);
+  }, [handleModelUpdated]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -526,7 +540,7 @@ export default function App() {
   };
 
   // Add dynamically parsed emails from batch uploads using O(N) Set dedup + batched persistence (no 50k Firestore loop!)
-  const handleAddNewEmails = async (newRecords: EmailRecord[]) => {
+  const handleAddNewEmails = useCallback(async (newRecords: EmailRecord[]) => {
     if (newRecords.length === 0) return;
     setEmails(prev => {
       const newKeys = new Set(newRecords.map(nr => `${nr.subject}::${nr.sender}`));
@@ -535,20 +549,22 @@ export default function App() {
     });
     setSelectedEmail(newRecords[0]);
 
-    if (currentUser) {
-      const updatedStats = incrementUserEmailsParsed(currentUser.uid, newRecords.length);
+    const user = currentUserRef.current;
+    if (user) {
+      const updatedStats = incrementUserEmailsParsed(user.uid, newRecords.length);
       setEmailsParsedCount(updatedStats.emailsParsedCount);
-      await saveEnclaveEmailsBatch(currentUser.uid, newRecords);
+      await saveEnclaveEmailsBatch(user.uid, newRecords);
       setSavedDataCount(prev => Math.max(prev, newRecords.length));
       setVaultSyncTick(t => t + 1);
     }
-  };
+  }, []);
 
   // Sync confirmed CSV dataset rows from Trainer into both Personal Audit Vault & Batch CSV Auditor (chunk-safe for 50k rows)
-  const handleArchiveTrainerCsvEmails = async (samples: TrainingSample[]) => {
-    if (!currentUser || samples.length === 0) return;
+  const handleArchiveTrainerCsvEmails = useCallback(async (samples: TrainingSample[]) => {
+    const user = currentUserRef.current;
+    if (!user || samples.length === 0) return;
 
-    const modelForEval = activeModel || loadUserTrainedModel(currentUser.uid);
+    const modelForEval = activeModelRef.current || loadUserTrainedModel(user.uid);
     const vocabCache = prepareModelVocabCache(modelForEval);
     const evaluatedRecords: EmailRecord[] = new Array(samples.length);
     const CHUNK = 1200;
@@ -570,7 +586,7 @@ export default function App() {
         id: s.id || `trncsv-${Date.now()}-${idx}`,
         subject: s.subject,
         sender: s.sender,
-        recipient: currentUser.email || 'analyst@neoaegis.local',
+        recipient: user.email || 'analyst@neoaegis.local',
         body: s.body,
         rawHeaders: headers,
         timestamp: new Date().toISOString(),
@@ -584,7 +600,7 @@ export default function App() {
       }
     }
 
-    const existingBatch = loadUserBatchRows(currentUser.uid) || [];
+    const existingBatch = loadUserBatchRows(user.uid) || [];
     const existingKeys = new Set(existingBatch.map((b: any) => `${String(b.subject).toLowerCase()}::${String(b.sender).toLowerCase()}`));
     const newBatchRows = evaluatedRecords
       .filter(r => !existingKeys.has(`${r.subject.toLowerCase()}::${r.sender.toLowerCase()}`))
@@ -602,18 +618,18 @@ export default function App() {
 
     if (newBatchRows.length > 0) {
       const mergedBatch = [...newBatchRows, ...existingBatch];
-      saveUserBatchRows(currentUser.uid, mergedBatch);
+      saveUserBatchRows(user.uid, mergedBatch);
       const idToken = await getFirebaseIdTokenSafely();
-      await syncUserWorkspaceToBackend(currentUser.uid, idToken, {
+      await syncUserWorkspaceToBackend(user.uid, idToken, {
         batchRows: mergedBatch
       });
     }
 
     await handleAddNewEmails(evaluatedRecords);
-  };
+  }, [handleAddNewEmails]);
 
   // Single email analyzed: save strictly to current user's profile and increment parsed counter
-  const handleSingleEmailAnalyzed = async (record: EmailRecord) => {
+  const handleSingleEmailAnalyzed = useCallback(async (record: EmailRecord) => {
     setEmails(prev => {
       const exists = prev.some(p => p.id === record.id);
       if (exists) {
@@ -623,15 +639,203 @@ export default function App() {
     });
     setSelectedEmail(record);
 
-    if (currentUser) {
-      const updatedStats = incrementUserEmailsParsed(currentUser.uid, 1);
+    const user = currentUserRef.current;
+    if (user) {
+      const updatedStats = incrementUserEmailsParsed(user.uid, 1);
       setEmailsParsedCount(updatedStats.emailsParsedCount);
-      await saveEmailToEnclaveProfile(currentUser.uid, record);
-      await syncUserIsolatedVault(currentUser.uid);
+      await saveEmailToEnclaveProfile(user.uid, record);
+      await syncUserIsolatedVault(user.uid);
     }
-  };
+  }, [syncUserIsolatedVault]);
 
-  const navItems: { id: PortalTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] = [
+  // Stable memoized callbacks for child tabs so React.memo never invalidates on parent state changes
+  const handleExportLogged = useCallback(() => {
+    if (currentUserRef.current) {
+      syncUserIsolatedVault(currentUserRef.current.uid);
+    }
+  }, [syncUserIsolatedVault]);
+
+  const handleSendEmailToTrainer = useCallback(async (sample: TrainingSample) => {
+    setIncomingEmailSamples(prev => [sample, ...prev]);
+    const user = currentUserRef.current;
+    if (user) {
+      const current = loadUserTrainerSamples(user.uid);
+      if (!current.some(s => s.id === sample.id)) {
+        saveUserTrainerSamples(user.uid, [sample, ...current]);
+      }
+      const tierInfo = classifyGranularEmailTier(
+        sample.subject,
+        sample.body,
+        sample.sender,
+        sample.rawHeaders || '',
+        sample.granularTier || sample.label
+      );
+      await saveUserDatasetEmailsBatch(user.uid, [
+        {
+          id: sample.id,
+          subject: sample.subject,
+          sender: sample.sender,
+          body: sample.body,
+          rawHeaders: sample.rawHeaders || `From: ${sample.sender}`,
+          label: sample.label,
+          granularTier: sample.granularTier || tierInfo.granularTier,
+          spamScore: 0,
+          phishingLikelihood: 0,
+          source: 'manual'
+        }
+      ]);
+      const idToken = await getFirebaseIdTokenSafely();
+      const synced = await contributeSamplesToBackend(
+        user.uid,
+        idToken,
+        [sample],
+        undefined,
+        true
+      );
+      handleCollectiveModelSynced(synced.model, synced.stats);
+    }
+    setPreferredTrainerUnit('text');
+  }, [handleCollectiveModelSynced]);
+
+  const handleSendImageToTrainer = useCallback(async (imgSample: ImageTrainingSample) => {
+    setIncomingImageSamples(prev => mergeImagesByKey([imgSample], prev));
+    const user = currentUserRef.current;
+    if (user) {
+      const existingImgs = loadUserTrainerImages(user.uid) || [];
+      const mergedImgs = mergeImagesByKey([imgSample], existingImgs);
+      saveUserTrainerImages(user.uid, mergedImgs);
+      saveUserImageAssessment(user.uid, imgSample);
+      const updatedAssessments = loadUserImageAssessments(user.uid);
+      const uniqueImgTotal = mergeImagesByKey(mergedImgs, updatedAssessments).length;
+      setSavedDataCount(prev => Math.max(prev, emailsLengthRef.current + uniqueImgTotal));
+      setVaultSyncTick(t => t + 1);
+      const idToken = await getFirebaseIdTokenSafely();
+      await syncUserWorkspaceToBackend(user.uid, idToken, {
+        trainerImages: mergedImgs,
+        imageAssessments: updatedAssessments
+      });
+      const synced = await contributeImagesToBackend(
+        user.uid,
+        idToken,
+        [imgSample],
+        undefined,
+        true
+      );
+      if (synced.ok) {
+        handleCollectiveModelSynced(null, synced.stats);
+        setVaultSyncTick(t => t + 1);
+      }
+    }
+    setPreferredTrainerUnit('image');
+  }, [handleCollectiveModelSynced]);
+
+  const handleRecordImageAssessment = useCallback(async (imgSample: ImageTrainingSample, options?: { isNewUpload?: boolean }) => {
+    const user = currentUserRef.current;
+    if (user) {
+      const existingImgs = loadUserTrainerImages(user.uid) || [];
+      const mergedImgs = mergeImagesByKey([imgSample], existingImgs);
+      saveUserTrainerImages(user.uid, mergedImgs);
+      saveUserImageAssessment(user.uid, imgSample);
+      const updatedAssessments = loadUserImageAssessments(user.uid);
+      setIncomingImageSamples(prev => mergeImagesByKey([imgSample], prev));
+
+      const uniqueImgTotal = mergeImagesByKey(mergedImgs, updatedAssessments).length;
+      if (options?.isNewUpload) {
+        const updatedStats = incrementUserEmailsParsed(user.uid, 1);
+        setEmailsParsedCount(updatedStats.emailsParsedCount);
+      }
+      setSavedDataCount(prev => Math.max(prev, emailsLengthRef.current + uniqueImgTotal));
+      setVaultSyncTick(t => t + 1);
+
+      const idToken = await getFirebaseIdTokenSafely();
+      await syncUserWorkspaceToBackend(user.uid, idToken, {
+        trainerImages: mergedImgs,
+        imageAssessments: updatedAssessments
+      });
+      const synced = await contributeImagesToBackend(
+        user.uid,
+        idToken,
+        [imgSample],
+        undefined,
+        true
+      );
+      if (synced.ok) {
+        handleCollectiveModelSynced(null, synced.stats);
+        setVaultSyncTick(t => t + 1);
+      }
+    }
+  }, [handleCollectiveModelSynced]);
+
+  const handleStageCsvToTrainer = useCallback((batchSamples: TrainingSample[]) => {
+    setIncomingEmailSamples(prev => mergeSamplesByKey(batchSamples, prev));
+    setPreferredTrainerUnit('text');
+  }, []);
+
+  const handleSendBatchToTrainer = useCallback(async (batchSamples: TrainingSample[]) => {
+    setIncomingEmailSamples(prev => mergeSamplesByKey(batchSamples, prev));
+    const user = currentUserRef.current;
+    if (user) {
+      const merged = mergeSamplesByKey(batchSamples, loadUserTrainerSamples(user.uid));
+      saveUserTrainerSamples(user.uid, merged);
+      const idToken = await getFirebaseIdTokenSafely();
+      const synced = await contributeSamplesToBackend(
+        user.uid,
+        idToken,
+        batchSamples,
+        undefined,
+        true
+      );
+      handleCollectiveModelSynced(synced.model, synced.stats);
+    }
+    setPreferredTrainerUnit('text');
+    navigateTab('trainer');
+  }, [handleCollectiveModelSynced, navigateTab]);
+
+  const handleImagesDatasetChanged = useCallback((updatedImgs: ImageTrainingSample[], options?: { addedCount?: number }) => {
+    setIncomingImageSamples(updatedImgs);
+    const user = currentUserRef.current;
+    if (user) {
+      if (updatedImgs.length === 0) {
+        saveUserImageAssessmentsList(user.uid, []);
+        getFirebaseIdTokenSafely().then(tok =>
+          syncUserWorkspaceToBackend(user.uid, tok, {
+            trainerImages: [],
+            imageAssessments: []
+          })
+        );
+      } else {
+        const currentAssessments = loadUserImageAssessments(user.uid);
+        const validIds = new Set(updatedImgs.map(i => i.id));
+        const pruned = currentAssessments.filter(a => validIds.has(a.id));
+        const mergedAssessments = mergeImagesByKey(updatedImgs, pruned);
+        saveUserImageAssessmentsList(user.uid, mergedAssessments);
+        if (options?.addedCount && options.addedCount > 0) {
+          const updatedStats = incrementUserEmailsParsed(user.uid, options.addedCount);
+          setEmailsParsedCount(updatedStats.emailsParsedCount);
+        }
+        setSavedDataCount(prev => Math.max(prev, emailsLengthRef.current + updatedImgs.length));
+        getFirebaseIdTokenSafely().then(tok =>
+          syncUserWorkspaceToBackend(user.uid, tok, {
+            imageAssessments: mergedAssessments
+          })
+        );
+      }
+    }
+    setVaultSyncTick(t => t + 1);
+  }, []);
+
+  const handleTextDatasetChanged = useCallback((updatedSamples: TrainingSample[]) => {
+    setIncomingEmailSamples(updatedSamples);
+    setVaultSyncTick(t => t + 1);
+  }, []);
+
+  const handleTriggerProfileRefresh = useCallback(async () => {
+    if (currentUserRef.current) {
+      await syncUserIsolatedVault(currentUserRef.current.uid);
+    }
+  }, [syncUserIsolatedVault]);
+
+  const navItems = useMemo<{ id: PortalTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[]>(() => [
     { id: 'dashboard', label: 'Overview Dashboard', icon: LayoutDashboard },
     { id: 'email', label: 'Mail Body Scanner', icon: Mail },
     { id: 'image', label: 'Image OCR Inspector', icon: Image },
@@ -641,7 +845,7 @@ export default function App() {
     { id: 'trainer', label: 'Trainer', icon: BrainCircuit },
     { id: 'profile', label: 'Profile Enclave', icon: User },
     { id: 'about', label: 'About NeoAegis', icon: Info }
-  ];
+  ], []);
 
   // ============================================================================
   // MANDATORY INITIAL SIGN UP / LOGIN GATEWAY BEFORE PORTAL OPENS
@@ -1082,7 +1286,7 @@ export default function App() {
                     <Clock className="w-3.5 h-3.5 text-[#137333]" />
                     <span>Working Hours</span>
                   </span>
-                  <span className="font-mono font-medium text-[#137333]">{formatWorkingDuration(workingSeconds)}</span>
+                  <WorkingDurationLabel uid={currentUser?.uid} className="font-mono font-medium text-[#137333]" />
                 </div>
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-[#5f6368] flex items-center gap-1.5">
@@ -1119,7 +1323,7 @@ export default function App() {
                       key={item.id}
                       type="button"
                       onClick={() => {
-                        setCurrentTab(item.id);
+                        navigateTab(item.id);
                         setMobileMenuOpen(false);
                       }}
                       className={`w-full px-3.5 py-2.5 rounded-xl text-xs font-medium transition flex items-center justify-between cursor-pointer ${
@@ -1217,7 +1421,7 @@ export default function App() {
               <span className="text-[#dadce0]">|</span>
               <span className="flex items-center gap-1.5" title="Your cumulative Working Hours Duration">
                 <Clock className="w-3.5 h-3.5 text-[#137333]" />
-                <span>Working Hours: <strong className="text-[#137333] font-mono font-medium">{formatWorkingDuration(workingSeconds)}</strong></span>
+                <span>Working Hours: <WorkingDurationLabel uid={currentUser?.uid} className="text-[#137333] font-mono font-medium" /></span>
               </span>
               <span className="text-[#dadce0]">|</span>
               <span className="flex items-center gap-1.5" title="Total Emails Parsed under your profile">
@@ -1252,7 +1456,7 @@ export default function App() {
               <div className="flex items-center gap-2" id="header-user-session">
                 <button
                   type="button"
-                  onClick={() => setCurrentTab('profile')}
+                  onClick={() => navigateTab('profile')}
                   className="flex items-center gap-2.5 pl-1.5 pr-3 py-1 bg-white hover:bg-[#f8f9fa] border border-[#dadce0] rounded-full transition cursor-pointer text-left"
                   title="Open Secure Profile Enclave"
                 >
@@ -1293,7 +1497,7 @@ export default function App() {
             <span className="text-[#dadce0]">&bull;</span>
             <span className="flex items-center gap-1">
               <Clock className="w-3 h-3 text-[#137333]" />
-              <span>Working Hours: <strong className="text-[#137333] font-mono font-medium">{formatWorkingDuration(workingSeconds)}</strong></span>
+              <span>Working Hours: <WorkingDurationLabel uid={currentUser?.uid} className="text-[#137333] font-mono font-medium" /></span>
             </span>
             <span className="text-[#dadce0]">&bull;</span>
             <span className="flex items-center gap-1">
@@ -1311,7 +1515,7 @@ export default function App() {
               return (
                 <button
                   key={item.id}
-                  onClick={() => setCurrentTab(item.id)}
+                  onClick={() => navigateTab(item.id)}
                   className={`px-3.5 py-2 text-xs font-medium rounded-full transition duration-150 flex items-center space-x-2 relative shrink-0 cursor-pointer ${
                     currentTab === item.id 
                       ? 'bg-[#e8f0fe] text-[#1967d2]' 
@@ -1336,267 +1540,122 @@ export default function App() {
         {/* Full-Width Main Workspace Container */}
         <div className="w-full">
           
-          {/* Main workspace container based on active Tab selection */}
+          {/* Main workspace container — lazily mounts each tab on first visit and keeps visited tabs mounted via CSS for instant navigation */}
           <div className="w-full bg-white border border-[#dadce0] p-5 md:p-6 rounded-2xl min-h-[500px]">
-            {currentTab === 'dashboard' && (
-              <Dashboard 
-                records={emails} 
-                selectedEmail={selectedEmail} 
-                onSelectEmail={setSelectedEmail}
-                savedDataCount={savedDataCount}
-                formattedWorkingDuration={formatWorkingDuration(workingSeconds)}
-                emailsParsedCount={emailsParsedCount}
-                currentUserUid={currentUser?.uid}
-                activeModel={activeModel}
-                onExportLogged={() => {
-                  if (currentUser) {
-                    syncUserIsolatedVault(currentUser.uid);
-                  }
-                }}
-              />
+            {visitedTabs.has('dashboard') && (
+              <div className={currentTab === 'dashboard' ? 'block' : 'hidden'}>
+                <Dashboard 
+                  records={emails} 
+                  selectedEmail={selectedEmail} 
+                  onSelectEmail={setSelectedEmail}
+                  savedDataCount={savedDataCount}
+                  emailsParsedCount={emailsParsedCount}
+                  currentUserUid={currentUser?.uid}
+                  activeModel={activeModel}
+                  onExportLogged={handleExportLogged}
+                />
+              </div>
             )}
 
-            {currentTab === 'email' && (
-              <EmailAnalyzer 
-                selectedEmail={selectedEmail} 
-                onAnalyzeFinished={handleSingleEmailAnalyzed}
-                activeModel={activeModel}
-                modelVersion={modelVersion}
-                onSendToTrainer={async (sample) => {
-                  setIncomingEmailSamples(prev => [sample, ...prev]);
-                  if (currentUser) {
-                    const current = loadUserTrainerSamples(currentUser.uid);
-                    if (!current.some(s => s.id === sample.id)) {
-                      saveUserTrainerSamples(currentUser.uid, [sample, ...current]);
-                    }
-                    const tierInfo = classifyGranularEmailTier(
-                      sample.subject,
-                      sample.body,
-                      sample.sender,
-                      sample.rawHeaders || '',
-                      sample.granularTier || sample.label
-                    );
-                    await saveUserDatasetEmailsBatch(currentUser.uid, [
-                      {
-                        id: sample.id,
-                        subject: sample.subject,
-                        sender: sample.sender,
-                        body: sample.body,
-                        rawHeaders: sample.rawHeaders || `From: ${sample.sender}`,
-                        label: sample.label,
-                        granularTier: sample.granularTier || tierInfo.granularTier,
-                        spamScore: 0,
-                        phishingLikelihood: 0,
-                        source: 'manual'
-                      }
-                    ]);
-                    const idToken = await getFirebaseIdTokenSafely();
-                    const synced = await contributeSamplesToBackend(
-                      currentUser.uid,
-                      idToken,
-                      [sample],
-                      undefined,
-                      true
-                    );
-                    handleCollectiveModelSynced(synced.model, synced.stats);
-                  }
-                  setPreferredTrainerUnit('text');
-                }}
-              />
+            {visitedTabs.has('email') && (
+              <div className={currentTab === 'email' ? 'block' : 'hidden'}>
+                <EmailAnalyzer 
+                  selectedEmail={selectedEmail} 
+                  onAnalyzeFinished={handleSingleEmailAnalyzed}
+                  activeModel={activeModel}
+                  modelVersion={modelVersion}
+                  onSendToTrainer={handleSendEmailToTrainer}
+                />
+              </div>
             )}
 
-            {currentTab === 'image' && (
-              <ImageAnalyzer
-                currentUserUid={currentUser?.uid}
-                syncTick={vaultSyncTick}
-                activeModel={activeModel}
-                modelVersion={modelVersion}
-                onSendToTrainer={async (imgSample) => {
-                  setIncomingImageSamples(prev => mergeImagesByKey([imgSample], prev));
-                  if (currentUser) {
-                    const existingImgs = loadUserTrainerImages(currentUser.uid) || [];
-                    const mergedImgs = mergeImagesByKey([imgSample], existingImgs);
-                    saveUserTrainerImages(currentUser.uid, mergedImgs);
-                    saveUserImageAssessment(currentUser.uid, imgSample);
-                    const updatedAssessments = loadUserImageAssessments(currentUser.uid);
-                    const uniqueImgTotal = mergeImagesByKey(mergedImgs, updatedAssessments).length;
-                    setSavedDataCount(prev => Math.max(prev, emails.length + uniqueImgTotal));
-                    setVaultSyncTick(t => t + 1);
-                    const idToken = await getFirebaseIdTokenSafely();
-                    await syncUserWorkspaceToBackend(currentUser.uid, idToken, {
-                      trainerImages: mergedImgs,
-                      imageAssessments: updatedAssessments
-                    });
-                    const synced = await contributeImagesToBackend(
-                      currentUser.uid,
-                      idToken,
-                      [imgSample],
-                      undefined,
-                      true
-                    );
-                    if (synced.ok) {
-                      handleCollectiveModelSynced(null, synced.stats);
-                      setVaultSyncTick(t => t + 1);
-                    }
-                  }
-                  setPreferredTrainerUnit('image');
-                }}
-                onRecordImageAssessment={async (imgSample, options) => {
-                  if (currentUser) {
-                    const existingImgs = loadUserTrainerImages(currentUser.uid) || [];
-                    const mergedImgs = mergeImagesByKey([imgSample], existingImgs);
-                    saveUserTrainerImages(currentUser.uid, mergedImgs);
-                    saveUserImageAssessment(currentUser.uid, imgSample);
-                    const updatedAssessments = loadUserImageAssessments(currentUser.uid);
-                    setIncomingImageSamples(prev => mergeImagesByKey([imgSample], prev));
-
-                    const uniqueImgTotal = mergeImagesByKey(mergedImgs, updatedAssessments).length;
-                    if (options?.isNewUpload) {
-                      const updatedStats = incrementUserEmailsParsed(currentUser.uid, 1);
-                      setEmailsParsedCount(updatedStats.emailsParsedCount);
-                    }
-                    setSavedDataCount(prev => Math.max(prev, emails.length + uniqueImgTotal));
-                    setVaultSyncTick(t => t + 1);
-
-                    const idToken = await getFirebaseIdTokenSafely();
-                    await syncUserWorkspaceToBackend(currentUser.uid, idToken, {
-                      trainerImages: mergedImgs,
-                      imageAssessments: updatedAssessments
-                    });
-                    const synced = await contributeImagesToBackend(
-                      currentUser.uid,
-                      idToken,
-                      [imgSample],
-                      undefined,
-                      true
-                    );
-                    if (synced.ok) {
-                      handleCollectiveModelSynced(null, synced.stats);
-                      setVaultSyncTick(t => t + 1);
-                    }
-                  }
-                }}
-                onSaveScanToVault={handleSingleEmailAnalyzed}
-              />
+            {visitedTabs.has('image') && (
+              <div className={currentTab === 'image' ? 'block' : 'hidden'}>
+                <ImageAnalyzer
+                  currentUserUid={currentUser?.uid}
+                  syncTick={vaultSyncTick}
+                  activeModel={activeModel}
+                  modelVersion={modelVersion}
+                  onSendToTrainer={handleSendImageToTrainer}
+                  onRecordImageAssessment={handleRecordImageAssessment}
+                  onSaveScanToVault={handleSingleEmailAnalyzed}
+                />
+              </div>
             )}
 
-            {currentTab === 'batch' && (
-              <BatchAnalyzer 
-                currentUserUid={currentUser?.uid}
-                onAddEmailRecords={handleAddNewEmails}
-                onCollectiveModelSynced={handleCollectiveModelSynced}
-                onStageCsvToTrainer={(batchSamples) => {
-                  setIncomingEmailSamples(prev => mergeSamplesByKey(batchSamples, prev));
-                  setPreferredTrainerUnit('text');
-                }}
-                onSendBatchToTrainer={async (batchSamples) => {
-                  setIncomingEmailSamples(prev => mergeSamplesByKey(batchSamples, prev));
-                  if (currentUser) {
-                    const merged = mergeSamplesByKey(batchSamples, loadUserTrainerSamples(currentUser.uid));
-                    saveUserTrainerSamples(currentUser.uid, merged);
-                    const idToken = await getFirebaseIdTokenSafely();
-                    const synced = await contributeSamplesToBackend(
-                      currentUser.uid,
-                      idToken,
-                      batchSamples,
-                      undefined,
-                      true
-                    );
-                    handleCollectiveModelSynced(synced.model, synced.stats);
-                  }
-                  setPreferredTrainerUnit('text');
-                  setCurrentTab('trainer');
-                }}
-                activeModel={activeModel}
-                modelVersion={modelVersion}
-                syncTick={vaultSyncTick}
-              />
+            {visitedTabs.has('batch') && (
+              <div className={currentTab === 'batch' ? 'block' : 'hidden'}>
+                <BatchAnalyzer 
+                  currentUserUid={currentUser?.uid}
+                  onAddEmailRecords={handleAddNewEmails}
+                  onCollectiveModelSynced={handleCollectiveModelSynced}
+                  onStageCsvToTrainer={handleStageCsvToTrainer}
+                  onSendBatchToTrainer={handleSendBatchToTrainer}
+                  activeModel={activeModel}
+                  modelVersion={modelVersion}
+                  syncTick={vaultSyncTick}
+                />
+              </div>
             )}
 
-            {currentTab === 'rag' && (
-              <ChatAssistant />
+            {visitedTabs.has('rag') && (
+              <div className={currentTab === 'rag' ? 'block' : 'hidden'}>
+                <ChatAssistant />
+              </div>
             )}
 
-            {currentTab === 'metrics' && (
-              <PerformanceMetrics 
-                records={emails}
-                activeModel={activeModel}
-                currentUserUid={currentUser?.uid}
-                collectiveStats={collectiveStats}
-                syncTick={vaultSyncTick}
-              />
+            {visitedTabs.has('metrics') && (
+              <div className={currentTab === 'metrics' ? 'block' : 'hidden'}>
+                <PerformanceMetrics 
+                  records={emails}
+                  activeModel={activeModel}
+                  currentUserUid={currentUser?.uid}
+                  collectiveStats={collectiveStats}
+                  syncTick={vaultSyncTick}
+                />
+              </div>
             )}
 
-            {currentTab === 'trainer' && currentUser && (
-              <TrainerLab
-                currentUserUid={currentUser.uid}
-                activeModel={activeModel}
-                onModelUpdated={handleModelUpdated}
-                incomingEmailSamples={incomingEmailSamples}
-                incomingImageSamples={incomingImageSamples}
-                preferredUnit={preferredTrainerUnit}
-                onArchiveUploadedCsvEmails={handleArchiveTrainerCsvEmails}
-                collectiveStats={collectiveStats}
-                onCollectiveModelSynced={handleCollectiveModelSynced}
-                onImagesDatasetChanged={(updatedImgs, options) => {
-                  setIncomingImageSamples(updatedImgs);
-                  if (updatedImgs.length === 0) {
-                    saveUserImageAssessmentsList(currentUser.uid, []);
-                    getFirebaseIdTokenSafely().then(tok =>
-                      syncUserWorkspaceToBackend(currentUser.uid, tok, {
-                        trainerImages: [],
-                        imageAssessments: []
-                      })
-                    );
-                  } else {
-                    const currentAssessments = loadUserImageAssessments(currentUser.uid);
-                    const validIds = new Set(updatedImgs.map(i => i.id));
-                    const pruned = currentAssessments.filter(a => validIds.has(a.id));
-                    const mergedAssessments = mergeImagesByKey(updatedImgs, pruned);
-                    saveUserImageAssessmentsList(currentUser.uid, mergedAssessments);
-                    if (options?.addedCount && options.addedCount > 0) {
-                      const updatedStats = incrementUserEmailsParsed(currentUser.uid, options.addedCount);
-                      setEmailsParsedCount(updatedStats.emailsParsedCount);
-                    }
-                    setSavedDataCount(prev => Math.max(prev, emails.length + updatedImgs.length));
-                    getFirebaseIdTokenSafely().then(tok =>
-                      syncUserWorkspaceToBackend(currentUser.uid, tok, {
-                        imageAssessments: mergedAssessments
-                      })
-                    );
-                  }
-                  setVaultSyncTick(t => t + 1);
-                }}
-                onTextDatasetChanged={(updatedSamples) => {
-                  setIncomingEmailSamples(updatedSamples);
-                  setVaultSyncTick(t => t + 1);
-                }}
-                syncTick={vaultSyncTick}
-              />
+            {visitedTabs.has('trainer') && currentUser && (
+              <div className={currentTab === 'trainer' ? 'block' : 'hidden'}>
+                <TrainerLab
+                  currentUserUid={currentUser.uid}
+                  activeModel={activeModel}
+                  onModelUpdated={handleModelUpdated}
+                  incomingEmailSamples={incomingEmailSamples}
+                  incomingImageSamples={incomingImageSamples}
+                  preferredUnit={preferredTrainerUnit}
+                  onArchiveUploadedCsvEmails={handleArchiveTrainerCsvEmails}
+                  collectiveStats={collectiveStats}
+                  onCollectiveModelSynced={handleCollectiveModelSynced}
+                  onImagesDatasetChanged={handleImagesDatasetChanged}
+                  onTextDatasetChanged={handleTextDatasetChanged}
+                  syncTick={vaultSyncTick}
+                />
+              </div>
             )}
 
-            {currentTab === 'profile' && (
-              <UserProfile 
-                selectedEmail={selectedEmail} 
-                scannedEmailsList={emails}
-                initialAuthMode={authMode}
-                workingSeconds={workingSeconds}
-                emailsParsedCount={emailsParsedCount}
-                onTriggerRefresh={async () => {
-                  if (currentUser) {
-                    await syncUserIsolatedVault(currentUser.uid);
-                  }
-                }}
-              />
+            {visitedTabs.has('profile') && (
+              <div className={currentTab === 'profile' ? 'block' : 'hidden'}>
+                <UserProfile 
+                  selectedEmail={selectedEmail} 
+                  scannedEmailsList={emails}
+                  initialAuthMode={authMode}
+                  emailsParsedCount={emailsParsedCount}
+                  onTriggerRefresh={handleTriggerProfileRefresh}
+                />
+              </div>
             )}
 
-            {currentTab === 'about' && (
-              <AboutSection
-                savedDataCount={savedDataCount}
-                formattedWorkingDuration={formatWorkingDuration(workingSeconds)}
-                emailsParsedCount={emailsParsedCount}
-                userEmail={currentUser?.email}
-              />
+            {visitedTabs.has('about') && (
+              <div className={currentTab === 'about' ? 'block' : 'hidden'}>
+                <AboutSection
+                  savedDataCount={savedDataCount}
+                  currentUserUid={currentUser?.uid}
+                  emailsParsedCount={emailsParsedCount}
+                  userEmail={currentUser?.email}
+                />
+              </div>
             )}
           </div>
 
@@ -1613,13 +1672,13 @@ export default function App() {
             </span>
             <span className="text-[#5f6368] text-xs truncate">
               Saved Data: <strong className="text-[#1a73e8] font-medium">{savedDataCount} items</strong> &middot; 
-              Working Duration: <strong className="text-[#137333] font-mono font-medium">{formatWorkingDuration(workingSeconds)}</strong> &middot; 
+              Working Duration: <WorkingDurationLabel uid={currentUser?.uid} className="text-[#137333] font-mono font-medium" /> &middot; 
               Emails Parsed: <strong className="text-[#202124] font-medium">{emailsParsedCount}</strong>
             </span>
           </div>
           <button
             type="button"
-            onClick={() => setCurrentTab('about')}
+            onClick={() => navigateTab('about')}
             className="text-xs text-[#1a73e8] hover:underline font-medium shrink-0 cursor-pointer"
           >
             About NeoAegis &amp; Software Aim &rarr;

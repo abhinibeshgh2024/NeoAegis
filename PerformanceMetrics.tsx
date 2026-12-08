@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Target, Mail, Image as ImageIcon, CheckCircle2, XCircle,
   Copy, Check, BarChart3, Grid3X3, Activity
@@ -53,7 +53,250 @@ function isImageVaultRecord(rec: EmailRecord): boolean {
   );
 }
 
-export default function PerformanceMetrics({
+interface AnalyticsSnapshot {
+  cases: EvaluatedCaseRow[];
+  mailCorrect: number;
+  mailTotal: number;
+  mailAccuracyPct: number | null;
+  imageCorrect: number;
+  imageTotal: number;
+  imageAccuracyPct: number | null;
+  totalCorrect: number;
+  totalAssessments: number;
+  overallAccuracyPct: number;
+  macroPrecision: number;
+  macroRecall: number;
+  macroF1: number;
+  rocAUC: number;
+  rocPoints: { fpr: number; tpr: number }[];
+  matrix3x3: Record<EmailLabel, Record<EmailLabel, number>>;
+  perClass: {
+    key: EmailLabel;
+    name: string;
+    precision: number;
+    recall: number;
+    f1: number;
+    support: number;
+    correct: number;
+  }[];
+  summaryBars: { metric: string; score: number }[];
+  tp: number;
+  fp: number;
+  tn: number;
+  fn: number;
+  fprPct: number;
+  detectionRatePct: number;
+}
+
+const EMPTY_ANALYTICS: AnalyticsSnapshot = {
+  cases: [],
+  mailCorrect: 0,
+  mailTotal: 0,
+  mailAccuracyPct: null,
+  imageCorrect: 0,
+  imageTotal: 0,
+  imageAccuracyPct: null,
+  totalCorrect: 0,
+  totalAssessments: 0,
+  overallAccuracyPct: 0,
+  macroPrecision: 0,
+  macroRecall: 0,
+  macroF1: 0,
+  rocAUC: 0,
+  rocPoints: [
+    { fpr: 0, tpr: 0 },
+    { fpr: 100, tpr: 0 }
+  ],
+  matrix3x3: {
+    legitimate: { legitimate: 0, spam: 0, phishing: 0 },
+    spam: { legitimate: 0, spam: 0, phishing: 0 },
+    phishing: { legitimate: 0, spam: 0, phishing: 0 }
+  },
+  perClass: CLASSES.map(cls => ({
+    key: cls,
+    name: cls.charAt(0).toUpperCase() + cls.slice(1),
+    precision: 0,
+    recall: 0,
+    f1: 0,
+    support: 0,
+    correct: 0
+  })),
+  summaryBars: [
+    { metric: 'Overall Acc', score: 0 },
+    { metric: 'Precision', score: 0 },
+    { metric: 'Recall', score: 0 },
+    { metric: 'F1 Score', score: 0 },
+    { metric: 'ROC AUC', score: 0 },
+    { metric: 'Mail Acc', score: 0 },
+    { metric: 'Image Acc', score: 0 }
+  ],
+  tp: 0,
+  fp: 0,
+  tn: 0,
+  fn: 0,
+  fprPct: 0,
+  detectionRatePct: 0
+};
+
+function finalizeAnalytics(
+  cases: EvaluatedCaseRow[],
+  mailCorrect: number,
+  mailTotal: number,
+  imageCorrect: number,
+  imageTotal: number
+): AnalyticsSnapshot {
+  const matrix3x3: Record<EmailLabel, Record<EmailLabel, number>> = {
+    legitimate: { legitimate: 0, spam: 0, phishing: 0 },
+    spam: { legitimate: 0, spam: 0, phishing: 0 },
+    phishing: { legitimate: 0, spam: 0, phishing: 0 }
+  };
+
+  let tp = 0;
+  let fp = 0;
+  let tn = 0;
+  let fn = 0;
+  let threatTotal = 0;
+  let cleanTotal = 0;
+
+  const thresholds = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 0];
+  const tpCounts = new Array(thresholds.length).fill(0);
+  const fpCounts = new Array(thresholds.length).fill(0);
+
+  for (let i = 0; i < cases.length; i++) {
+    const c = cases[i];
+    matrix3x3[c.actual][c.predicted]++;
+    const actualThreat = c.actual !== 'legitimate';
+    const predThreat = c.predicted !== 'legitimate';
+    if (actualThreat && predThreat) tp++;
+    else if (!actualThreat && predThreat) fp++;
+    else if (!actualThreat && !predThreat) tn++;
+    else fn++;
+
+    if (actualThreat) threatTotal++;
+    else cleanTotal++;
+
+    for (let t = 0; t < thresholds.length; t++) {
+      if (c.threatScore >= thresholds[t]) {
+        if (actualThreat) tpCounts[t]++;
+        else fpCounts[t]++;
+      }
+    }
+  }
+
+  const perClass = CLASSES.map(cls => {
+    const truePos = matrix3x3[cls][cls];
+    let predictedTotal = 0;
+    let actualTotal = 0;
+    for (const other of CLASSES) {
+      predictedTotal += matrix3x3[other][cls];
+      actualTotal += matrix3x3[cls][other];
+    }
+    const precision = predictedTotal > 0 ? (truePos / predictedTotal) * 100 : 0;
+    const recall = actualTotal > 0 ? (truePos / actualTotal) * 100 : 0;
+    const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+    return {
+      key: cls,
+      name: cls.charAt(0).toUpperCase() + cls.slice(1),
+      precision: Number(precision.toFixed(1)),
+      recall: Number(recall.toFixed(1)),
+      f1: Number(f1.toFixed(1)),
+      support: actualTotal,
+      correct: truePos
+    };
+  });
+
+  const activeClasses = perClass.filter(c => c.support > 0);
+  const divisor = activeClasses.length || 1;
+  const macroPrecision =
+    activeClasses.length > 0
+      ? Number((activeClasses.reduce((s, c) => s + c.precision, 0) / divisor).toFixed(1))
+      : 0;
+  const macroRecall =
+    activeClasses.length > 0
+      ? Number((activeClasses.reduce((s, c) => s + c.recall, 0) / divisor).toFixed(1))
+      : 0;
+  const macroF1 =
+    activeClasses.length > 0
+      ? Number((activeClasses.reduce((s, c) => s + c.f1, 0) / divisor).toFixed(1))
+      : 0;
+
+  const totalCorrect = mailCorrect + imageCorrect;
+  const totalAssessments = mailTotal + imageTotal;
+  const overallAccuracyPct =
+    totalAssessments > 0 ? Number(((totalCorrect / totalAssessments) * 100).toFixed(1)) : 0;
+  const mailAccuracyPct =
+    mailTotal > 0 ? Number(((mailCorrect / mailTotal) * 100).toFixed(1)) : null;
+  const imageAccuracyPct =
+    imageTotal > 0 ? Number(((imageCorrect / imageTotal) * 100).toFixed(1)) : null;
+
+  const rocPoints =
+    cases.length > 0 && threatTotal > 0 && cleanTotal > 0
+      ? thresholds
+          .map((_th, t) => ({
+            fpr: Number(((fpCounts[t] / cleanTotal) * 100).toFixed(1)),
+            tpr: Number(((tpCounts[t] / threatTotal) * 100).toFixed(1))
+          }))
+          .sort((a, b) => a.fpr - b.fpr || a.tpr - b.tpr)
+      : [
+          { fpr: 0, tpr: 0 },
+          { fpr: 100, tpr: totalAssessments > 0 ? 100 : 0 }
+        ];
+
+  let aucArea = 0;
+  for (let i = 1; i < rocPoints.length; i++) {
+    const dx = (rocPoints[i].fpr - rocPoints[i - 1].fpr) / 100;
+    const avgY = ((rocPoints[i].tpr + rocPoints[i - 1].tpr) / 2) / 100;
+    aucArea += dx * avgY;
+  }
+  const rocAUC =
+    cases.length > 0 && threatTotal > 0 && cleanTotal > 0
+      ? Number(Math.max(0.5, Math.min(1, aucArea)).toFixed(3))
+      : totalAssessments > 0
+      ? Number((overallAccuracyPct / 100).toFixed(3))
+      : 0;
+
+  const summaryBars = [
+    { metric: 'Overall Acc', score: overallAccuracyPct },
+    { metric: 'Precision', score: macroPrecision },
+    { metric: 'Recall', score: macroRecall },
+    { metric: 'F1 Score', score: macroF1 },
+    { metric: 'ROC AUC', score: Number((rocAUC * 100).toFixed(1)) },
+    { metric: 'Mail Acc', score: mailAccuracyPct ?? 0 },
+    { metric: 'Image Acc', score: imageAccuracyPct ?? 0 }
+  ];
+
+  const fprPct = fp + tn > 0 ? Number(((fp / (fp + tn)) * 100).toFixed(1)) : 0;
+  const detectionRatePct = tp + fn > 0 ? Number(((tp / (tp + fn)) * 100).toFixed(1)) : 0;
+
+  return {
+    cases,
+    mailCorrect,
+    mailTotal,
+    mailAccuracyPct,
+    imageCorrect,
+    imageTotal,
+    imageAccuracyPct,
+    totalCorrect,
+    totalAssessments,
+    overallAccuracyPct,
+    macroPrecision,
+    macroRecall,
+    macroF1,
+    rocAUC,
+    rocPoints,
+    matrix3x3,
+    perClass,
+    summaryBars,
+    tp,
+    fp,
+    tn,
+    fn,
+    fprPct,
+    detectionRatePct
+  };
+}
+
+function PerformanceMetrics({
   records,
   activeModel,
   currentUserUid,
@@ -64,11 +307,21 @@ export default function PerformanceMetrics({
   const PAGE_SIZE = 50;
   const [copiedText, setCopiedText] = useState(false);
 
-  const analytics = useMemo(() => {
+  const computeSyncSmallOrCached = (): { snapshot: AnalyticsSnapshot; needsAsync: boolean } => {
+    const batchRows = currentUserUid ? loadUserBatchRows(currentUserUid) || [] : [];
+    const trainerSamples = currentUserUid ? loadUserTrainerSamples(currentUserUid) || [] : [];
+    const trainerImages = currentUserUid ? loadUserTrainerImages(currentUserUid) || [] : [];
+    const assessedImages = currentUserUid ? loadUserImageAssessments(currentUserUid) || [] : [];
+    const totalRaw = batchRows.length + trainerSamples.length + records.length + trainerImages.length + assessedImages.length;
+    if (totalRaw > 450) {
+      return { snapshot: EMPTY_ANALYTICS, needsAsync: true };
+    }
+
     const cases: EvaluatedCaseRow[] = [];
     const seenMails = new Set<string>();
     const seenImages = new Set<string>();
     const resolvedModel = activeModel !== undefined ? activeModel : loadUserTrainedModel(currentUserUid);
+    const resolvedVer = resolvedModel?.version || 0;
     const vocabCache = prepareModelVocabCache(resolvedModel);
 
     let mailCorrect = 0;
@@ -76,33 +329,42 @@ export default function PerformanceMetrics({
     let imageCorrect = 0;
     let imageTotal = 0;
 
-    // 1. Evaluate ONLY this user's own Mail Assessments
     const evaluateMail = (
       id: string,
       subject: string,
       body: string,
       sender: string,
       rawHeaders: string | undefined,
-      actualLabel: EmailLabel
+      actualLabel: EmailLabel,
+      cachedPredicted?: EmailLabel,
+      cachedScore?: number,
+      cachedVersion?: number
     ) => {
       const key = `${String(subject || '').trim().toLowerCase()}::${String(sender || '').trim().toLowerCase()}`;
       if (seenMails.has(key)) return;
       seenMails.add(key);
 
-      const headers = rawHeaders || `From: ${sender}\nDKIM: Pass\nSPF: Pass`;
-      const res = analyzeEmailWithModel(subject, body, headers, sender, resolvedModel, vocabCache);
-      const predThreat = res.metrics.spamScore >= 50 || res.metrics.phishingLikelihood >= 55;
-      const predictedLabel: EmailLabel = res.modelPrediction
-        ? res.modelPrediction.predictedLabel
-        : predThreat
-        ? res.metrics.phishingLikelihood >= 55
-          ? 'phishing'
-          : 'spam'
-        : 'legitimate';
+      let predictedLabel: EmailLabel;
+      let threatScore: number;
 
-      const threatScore = Math.max(res.metrics.spamScore, res.metrics.phishingLikelihood);
+      if (cachedPredicted && cachedScore !== undefined && cachedVersion === resolvedVer) {
+        predictedLabel = cachedPredicted;
+        threatScore = cachedScore;
+      } else {
+        const headers = rawHeaders || `From: ${sender}\nDKIM: Pass\nSPF: Pass`;
+        const res = analyzeEmailWithModel(subject, body, headers, sender, resolvedModel, vocabCache);
+        const predThreat = res.metrics.spamScore >= 50 || res.metrics.phishingLikelihood >= 55;
+        predictedLabel = res.modelPrediction
+          ? res.modelPrediction.predictedLabel
+          : predThreat
+          ? res.metrics.phishingLikelihood >= 55
+            ? 'phishing'
+            : 'spam'
+          : 'legitimate';
+        threatScore = Math.max(res.metrics.spamScore, res.metrics.phishingLikelihood);
+      }
+
       const correct = predictedLabel === actualLabel;
-
       mailTotal++;
       if (correct) mailCorrect++;
 
@@ -117,85 +379,70 @@ export default function PerformanceMetrics({
       });
     };
 
-    if (currentUserUid) {
-      const batchRows = loadUserBatchRows(currentUserUid) || [];
-      for (const row of batchRows) {
-        const lbl: EmailLabel =
-          row.actualLabel || (row.actual === 'ham' ? 'legitimate' : 'spam');
-        evaluateMail(
-          row.id || `batch-${mailTotal + 1}`,
-          row.subject || '(No Subject)',
-          row.body || '',
-          row.sender || 'unknown@sender.org',
-          row.rawHeaders,
-          lbl
-        );
-      }
+    for (const row of batchRows) {
+      const lbl: EmailLabel = row.actualLabel || (row.actual === 'ham' ? 'legitimate' : 'spam');
+      evaluateMail(
+        row.id || `batch-${mailTotal + 1}`,
+        row.subject || '(No Subject)',
+        row.body || '',
+        row.sender || 'unknown@sender.org',
+        row.rawHeaders,
+        lbl,
+        row.predictedLabel,
+        row.metrics ? Math.max(row.metrics.spamScore, row.metrics.phishingLikelihood) : row.score,
+        row.scoredModelVersion
+      );
+    }
 
-      const trainerSamples = loadUserTrainerSamples(currentUserUid) || [];
-      for (const sample of trainerSamples) {
-        evaluateMail(
-          sample.id || `trn-${mailTotal + 1}`,
-          sample.subject,
-          sample.body,
-          sample.sender,
-          sample.rawHeaders,
-          sample.label
-        );
-      }
+    for (const sample of trainerSamples) {
+      evaluateMail(
+        sample.id || `trn-${mailTotal + 1}`,
+        sample.subject,
+        sample.body,
+        sample.sender,
+        sample.rawHeaders,
+        sample.label
+      );
     }
 
     for (const rec of records) {
       if (isImageVaultRecord(rec) || !rec.groundTruthLabel) continue;
-      evaluateMail(
-        rec.id,
-        rec.subject,
-        rec.body,
-        rec.sender,
-        rec.rawHeaders,
-        rec.groundTruthLabel
-      );
+      evaluateMail(rec.id, rec.subject, rec.body, rec.sender, rec.rawHeaders, rec.groundTruthLabel);
     }
 
-    // 2. Evaluate ONLY this user's own Image Assessments & Trainer Dataset Images
     const seenImageIds = new Set<string>();
     const seenImageNames = new Set<string>();
-    if (currentUserUid) {
-      const trainerImages = loadUserTrainerImages(currentUserUid) || [];
-      const assessedImages = loadUserImageAssessments(currentUserUid) || [];
-      // Prefer trainerImages (newest edited labels/OCR), then assessedImages
-      for (const img of [...trainerImages, ...assessedImages]) {
-        const idKey = img.id ? String(img.id).trim().toLowerCase() : '';
-        const nameKey = String(img.fileName || '').trim().toLowerCase();
-        const dedupKey = idKey || nameKey;
-        if (!dedupKey || seenImageIds.has(dedupKey) || seenImages.has(dedupKey)) continue;
-        seenImageIds.add(dedupKey);
-        seenImages.add(dedupKey);
-        if (nameKey) seenImageNames.add(nameKey);
+    for (const img of [...trainerImages, ...assessedImages]) {
+      const idKey = img.id ? String(img.id).trim().toLowerCase() : '';
+      const nameKey = String(img.fileName || '').trim().toLowerCase();
+      const dedupKey = idKey || nameKey;
+      if (!dedupKey || seenImageIds.has(dedupKey) || seenImages.has(dedupKey)) continue;
+      seenImageIds.add(dedupKey);
+      seenImages.add(dedupKey);
+      if (nameKey) seenImageNames.add(nameKey);
 
-        const pred = predictImageWithModel(
-          img.extractedFeatures,
-          img.ocrText,
-          resolvedModel?.imageUnit,
-          undefined,
-          resolvedModel,
-          { allowPixelScoringWhenUnclear: true }
-        );
-        const threatScore = Math.max(pred.spamScore, pred.phishingLikelihood);
-        const correct = pred.predictedLabel === img.label;
-        imageTotal++;
-        if (correct) imageCorrect++;
+      const pred = predictImageWithModel(
+        img.extractedFeatures,
+        img.ocrText,
+        resolvedModel?.imageUnit,
+        undefined,
+        resolvedModel,
+        { allowPixelScoringWhenUnclear: true }
+      );
+      const threatScore = Math.max(pred.spamScore, pred.phishingLikelihood);
+      const correct = pred.predictedLabel === img.label;
+      imageTotal++;
+      if (correct) imageCorrect++;
 
-        cases.push({
-          id: img.id || `img-${imageTotal}`,
-          title: img.fileName || 'Uploaded Image',
-          sourceType: 'Image',
-          actual: img.label,
-          predicted: pred.predictedLabel,
-          threatScore,
-          correct
-        });
-      }
+      cases.push({
+        id: img.id || `img-${imageTotal}`,
+        title: img.fileName || 'Uploaded Image',
+        sourceType: 'Image',
+        actual: img.label,
+        predicted: pred.predictedLabel,
+        threatScore,
+        correct
+      });
     }
 
     for (const rec of records) {
@@ -228,147 +475,225 @@ export default function PerformanceMetrics({
       });
     }
 
-    // 3. Build 3x3 Multi-Class Confusion Matrix & Per-Class Precision/Recall/F1
-    const matrix3x3: Record<EmailLabel, Record<EmailLabel, number>> = {
-      legitimate: { legitimate: 0, spam: 0, phishing: 0 },
-      spam: { legitimate: 0, spam: 0, phishing: 0 },
-      phishing: { legitimate: 0, spam: 0, phishing: 0 }
+    return {
+      snapshot: finalizeAnalytics(cases, mailCorrect, mailTotal, imageCorrect, imageTotal),
+      needsAsync: false
+    };
+  };
+
+  const [analytics, setAnalytics] = useState<AnalyticsSnapshot>(() => computeSyncSmallOrCached().snapshot);
+  const [isEvaluating, setIsEvaluating] = useState<boolean>(false);
+
+  useEffect(() => {
+    const syncCheck = computeSyncSmallOrCached();
+    if (!syncCheck.needsAsync) {
+      setAnalytics(syncCheck.snapshot);
+      setIsEvaluating(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsEvaluating(true);
+
+    const runChunkedEvaluation = async () => {
+      // Yield 1 macrotask so tab paint happens immediately before heavy scoring
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (cancelled) return;
+
+      const cases: EvaluatedCaseRow[] = [];
+      const seenMails = new Set<string>();
+      const seenImages = new Set<string>();
+      const resolvedModel = activeModel !== undefined ? activeModel : loadUserTrainedModel(currentUserUid);
+      const resolvedVer = resolvedModel?.version || 0;
+      const vocabCache = prepareModelVocabCache(resolvedModel);
+
+      let mailCorrect = 0;
+      let mailTotal = 0;
+      let imageCorrect = 0;
+      let imageTotal = 0;
+      let processedSinceYield = 0;
+      const CHUNK = 1200;
+
+      const evaluateMail = (
+        id: string,
+        subject: string,
+        body: string,
+        sender: string,
+        rawHeaders: string | undefined,
+        actualLabel: EmailLabel,
+        cachedPredicted?: EmailLabel,
+        cachedScore?: number,
+        cachedVersion?: number
+      ) => {
+        const key = `${String(subject || '').trim().toLowerCase()}::${String(sender || '').trim().toLowerCase()}`;
+        if (seenMails.has(key)) return;
+        seenMails.add(key);
+
+        let predictedLabel: EmailLabel;
+        let threatScore: number;
+
+        if (cachedPredicted && cachedScore !== undefined && cachedVersion === resolvedVer) {
+          predictedLabel = cachedPredicted;
+          threatScore = cachedScore;
+        } else {
+          const headers = rawHeaders || `From: ${sender}\nDKIM: Pass\nSPF: Pass`;
+          const res = analyzeEmailWithModel(subject, body, headers, sender, resolvedModel, vocabCache);
+          const predThreat = res.metrics.spamScore >= 50 || res.metrics.phishingLikelihood >= 55;
+          predictedLabel = res.modelPrediction
+            ? res.modelPrediction.predictedLabel
+            : predThreat
+            ? res.metrics.phishingLikelihood >= 55
+              ? 'phishing'
+              : 'spam'
+            : 'legitimate';
+          threatScore = Math.max(res.metrics.spamScore, res.metrics.phishingLikelihood);
+          processedSinceYield++;
+        }
+
+        const correct = predictedLabel === actualLabel;
+        mailTotal++;
+        if (correct) mailCorrect++;
+
+        cases.push({
+          id,
+          title: subject || '(No Subject)',
+          sourceType: 'Mail',
+          actual: actualLabel,
+          predicted: predictedLabel,
+          threatScore,
+          correct
+        });
+      };
+
+      const batchRows = currentUserUid ? loadUserBatchRows(currentUserUid) || [] : [];
+      for (let i = 0; i < batchRows.length; i++) {
+        if (cancelled) return;
+        const row = batchRows[i];
+        const lbl: EmailLabel = row.actualLabel || (row.actual === 'ham' ? 'legitimate' : 'spam');
+        evaluateMail(
+          row.id || `batch-${mailTotal + 1}`,
+          row.subject || '(No Subject)',
+          row.body || '',
+          row.sender || 'unknown@sender.org',
+          row.rawHeaders,
+          lbl,
+          row.predictedLabel,
+          row.metrics ? Math.max(row.metrics.spamScore, row.metrics.phishingLikelihood) : row.score,
+          row.scoredModelVersion
+        );
+        if (processedSinceYield >= CHUNK) {
+          processedSinceYield = 0;
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+
+      const trainerSamples = currentUserUid ? loadUserTrainerSamples(currentUserUid) || [] : [];
+      for (let i = 0; i < trainerSamples.length; i++) {
+        if (cancelled) return;
+        const sample = trainerSamples[i];
+        evaluateMail(
+          sample.id || `trn-${mailTotal + 1}`,
+          sample.subject,
+          sample.body,
+          sample.sender,
+          sample.rawHeaders,
+          sample.label
+        );
+        if (processedSinceYield >= CHUNK) {
+          processedSinceYield = 0;
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+
+      for (let i = 0; i < records.length; i++) {
+        if (cancelled) return;
+        const rec = records[i];
+        if (isImageVaultRecord(rec) || !rec.groundTruthLabel) continue;
+        evaluateMail(rec.id, rec.subject, rec.body, rec.sender, rec.rawHeaders, rec.groundTruthLabel);
+        if (processedSinceYield >= CHUNK) {
+          processedSinceYield = 0;
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+
+      const seenImageIds = new Set<string>();
+      const seenImageNames = new Set<string>();
+      const trainerImages = currentUserUid ? loadUserTrainerImages(currentUserUid) || [] : [];
+      const assessedImages = currentUserUid ? loadUserImageAssessments(currentUserUid) || [] : [];
+      for (const img of [...trainerImages, ...assessedImages]) {
+        if (cancelled) return;
+        const idKey = img.id ? String(img.id).trim().toLowerCase() : '';
+        const nameKey = String(img.fileName || '').trim().toLowerCase();
+        const dedupKey = idKey || nameKey;
+        if (!dedupKey || seenImageIds.has(dedupKey) || seenImages.has(dedupKey)) continue;
+        seenImageIds.add(dedupKey);
+        seenImages.add(dedupKey);
+        if (nameKey) seenImageNames.add(nameKey);
+
+        const pred = predictImageWithModel(
+          img.extractedFeatures,
+          img.ocrText,
+          resolvedModel?.imageUnit,
+          undefined,
+          resolvedModel,
+          { allowPixelScoringWhenUnclear: true }
+        );
+        const threatScore = Math.max(pred.spamScore, pred.phishingLikelihood);
+        const correct = pred.predictedLabel === img.label;
+        imageTotal++;
+        if (correct) imageCorrect++;
+
+        cases.push({
+          id: img.id || `img-${imageTotal}`,
+          title: img.fileName || 'Uploaded Image',
+          sourceType: 'Image',
+          actual: img.label,
+          predicted: pred.predictedLabel,
+          threatScore,
+          correct
+        });
+      }
+
+      for (const rec of records) {
+        if (cancelled) return;
+        if (!isImageVaultRecord(rec) || !rec.groundTruthLabel) continue;
+        const baseRecId = String(rec.id || '').replace(/^imgscan-/, '').trim().toLowerCase();
+        const cleanName = String(rec.subject || '').replace(/^\[Image Scan\]\s*/i, '').trim().toLowerCase();
+        if ((baseRecId && seenImageIds.has(baseRecId)) || (cleanName && seenImageNames.has(cleanName))) continue;
+        if (baseRecId) seenImageIds.add(baseRecId);
+        if (cleanName) seenImageNames.add(cleanName);
+
+        const predictedLabel: EmailLabel =
+          rec.metrics.phishingLikelihood >= 55
+            ? 'phishing'
+            : rec.metrics.spamScore >= 50
+            ? 'spam'
+            : 'legitimate';
+        const threatScore = Math.max(rec.metrics.spamScore, rec.metrics.phishingLikelihood);
+        const correct = predictedLabel === rec.groundTruthLabel;
+        imageTotal++;
+        if (correct) imageCorrect++;
+
+        cases.push({
+          id: rec.id,
+          title: rec.subject,
+          sourceType: 'Image',
+          actual: rec.groundTruthLabel,
+          predicted: predictedLabel,
+          threatScore,
+          correct
+        });
+      }
+
+      if (!cancelled) {
+        setAnalytics(finalizeAnalytics(cases, mailCorrect, mailTotal, imageCorrect, imageTotal));
+        setIsEvaluating(false);
+      }
     };
 
-    let tp = 0;
-    let fp = 0;
-    let tn = 0;
-    let fn = 0;
-
-    for (const c of cases) {
-      matrix3x3[c.actual][c.predicted]++;
-      const actualThreat = c.actual !== 'legitimate';
-      const predThreat = c.predicted !== 'legitimate';
-      if (actualThreat && predThreat) tp++;
-      else if (!actualThreat && predThreat) fp++;
-      else if (!actualThreat && !predThreat) tn++;
-      else fn++;
-    }
-
-    const perClass = CLASSES.map(cls => {
-      const truePos = matrix3x3[cls][cls];
-      let predictedTotal = 0;
-      let actualTotal = 0;
-      for (const other of CLASSES) {
-        predictedTotal += matrix3x3[other][cls];
-        actualTotal += matrix3x3[cls][other];
-      }
-      const precision = predictedTotal > 0 ? (truePos / predictedTotal) * 100 : 0;
-      const recall = actualTotal > 0 ? (truePos / actualTotal) * 100 : 0;
-      const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
-      return {
-        key: cls,
-        name: cls.charAt(0).toUpperCase() + cls.slice(1),
-        precision: Number(precision.toFixed(1)),
-        recall: Number(recall.toFixed(1)),
-        f1: Number(f1.toFixed(1)),
-        support: actualTotal,
-        correct: truePos
-      };
-    });
-
-    const activeClasses = perClass.filter(c => c.support > 0);
-    const divisor = activeClasses.length || 1;
-    const macroPrecision =
-      activeClasses.length > 0
-        ? Number((activeClasses.reduce((s, c) => s + c.precision, 0) / divisor).toFixed(1))
-        : 0;
-    const macroRecall =
-      activeClasses.length > 0
-        ? Number((activeClasses.reduce((s, c) => s + c.recall, 0) / divisor).toFixed(1))
-        : 0;
-    const macroF1 =
-      activeClasses.length > 0
-        ? Number((activeClasses.reduce((s, c) => s + c.f1, 0) / divisor).toFixed(1))
-        : 0;
-
-    const totalCorrect = mailCorrect + imageCorrect;
-    const totalAssessments = mailTotal + imageTotal;
-    const overallAccuracyPct =
-      totalAssessments > 0 ? Number(((totalCorrect / totalAssessments) * 100).toFixed(1)) : 0;
-    const mailAccuracyPct =
-      mailTotal > 0 ? Number(((mailCorrect / mailTotal) * 100).toFixed(1)) : null;
-    const imageAccuracyPct =
-      imageTotal > 0 ? Number(((imageCorrect / imageTotal) * 100).toFixed(1)) : null;
-
-    // 4. Real ROC Curve & Trapezoidal AUC from evaluated items
-    const thresholds = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 0];
-    const threatCases = cases.filter(c => c.actual !== 'legitimate');
-    const cleanCases = cases.filter(c => c.actual === 'legitimate');
-    const rocPoints =
-      cases.length > 0 && threatCases.length > 0 && cleanCases.length > 0
-        ? thresholds
-            .map(th => {
-              const tPos = threatCases.filter(c => c.threatScore >= th).length;
-              const fPos = cleanCases.filter(c => c.threatScore >= th).length;
-              return {
-                fpr: Number(((fPos / cleanCases.length) * 100).toFixed(1)),
-                tpr: Number(((tPos / threatCases.length) * 100).toFixed(1))
-              };
-            })
-            .sort((a, b) => a.fpr - b.fpr || a.tpr - b.tpr)
-        : [
-            { fpr: 0, tpr: 0 },
-            { fpr: 100, tpr: totalAssessments > 0 ? 100 : 0 }
-          ];
-
-    let aucArea = 0;
-    for (let i = 1; i < rocPoints.length; i++) {
-      const dx = (rocPoints[i].fpr - rocPoints[i - 1].fpr) / 100;
-      const avgY = ((rocPoints[i].tpr + rocPoints[i - 1].tpr) / 2) / 100;
-      aucArea += dx * avgY;
-    }
-    const rocAUC =
-      cases.length > 0 && threatCases.length > 0 && cleanCases.length > 0
-        ? Number(Math.max(0.5, Math.min(1, aucArea)).toFixed(3))
-        : totalAssessments > 0
-        ? Number((overallAccuracyPct / 100).toFixed(3))
-        : 0;
-
-    // Overall benchmark bar graph series
-    const summaryBars = [
-      { metric: 'Overall Acc', score: overallAccuracyPct },
-      { metric: 'Precision', score: macroPrecision },
-      { metric: 'Recall', score: macroRecall },
-      { metric: 'F1 Score', score: macroF1 },
-      { metric: 'ROC AUC', score: Number((rocAUC * 100).toFixed(1)) },
-      { metric: 'Mail Acc', score: mailAccuracyPct ?? 0 },
-      { metric: 'Image Acc', score: imageAccuracyPct ?? 0 }
-    ];
-
-    const fprPct = fp + tn > 0 ? Number(((fp / (fp + tn)) * 100).toFixed(1)) : 0;
-    const detectionRatePct = tp + fn > 0 ? Number(((tp / (tp + fn)) * 100).toFixed(1)) : 0;
-
-    return {
-      cases,
-      mailCorrect,
-      mailTotal,
-      mailAccuracyPct,
-      imageCorrect,
-      imageTotal,
-      imageAccuracyPct,
-      totalCorrect,
-      totalAssessments,
-      overallAccuracyPct,
-      macroPrecision,
-      macroRecall,
-      macroF1,
-      rocAUC,
-      rocPoints,
-      matrix3x3,
-      perClass,
-      summaryBars,
-      tp,
-      fp,
-      tn,
-      fn,
-      fprPct,
-      detectionRatePct
+    void runChunkedEvaluation();
+    return () => {
+      cancelled = true;
     };
   }, [records, activeModel, currentUserUid, syncTick]);
 
@@ -432,6 +757,11 @@ export default function PerformanceMetrics({
             <h2 className="text-base font-medium text-slate-900">
               Overall Accuracy, Precision &amp; Confusion Matrix
             </h2>
+            {isEvaluating && (
+              <span className="px-2.5 py-0.5 bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-medium rounded-full">
+                Evaluating...
+              </span>
+            )}
           </div>
           <InfoButton
             title="Real User-Scoped Performance"
@@ -864,3 +1194,5 @@ export default function PerformanceMetrics({
     </div>
   );
 }
+
+export default React.memo(PerformanceMetrics);
