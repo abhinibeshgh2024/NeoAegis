@@ -271,6 +271,53 @@ export function extractImageTelemetryFromSource(
   });
 }
 
+/**
+ * Compacts oversized image dataUrls (e.g. > 350 KB) into a crisp <= 960px JPEG
+ * AFTER full-resolution OCR & Canvas pixel telemetry have been extracted,
+ * keeping IndexedDB and workspace sync fast and reliable.
+ */
+export function compactImageDataUrl(dataUrl: string, maxDim = 960): Promise<string> {
+  return new Promise(resolve => {
+    if (
+      typeof document === 'undefined' ||
+      typeof Image === 'undefined' ||
+      !dataUrl ||
+      dataUrl.length <= 380000
+    ) {
+      resolve(dataUrl);
+      return;
+    }
+    const img = new window.Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const natW = img.naturalWidth || img.width || 480;
+        const natH = img.naturalHeight || img.height || 270;
+        const ratio = Math.min(1, maxDim / Math.max(natW, natH));
+        const w = Math.max(64, Math.round(natW * ratio));
+        const h = Math.max(64, Math.round(natH * ratio));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const compacted = canvas.toDataURL('image/jpeg', 0.82);
+        resolve(compacted.length < dataUrl.length ? compacted : dataUrl);
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 // ============================================================================
 // Baseline Visual Scorer & Trained Model Inference
 // ============================================================================
@@ -448,12 +495,14 @@ export function predictImageWithModel(
   ocrText: string,
   imageModel?: TrainedImageModelArtifact | null,
   ocrConfidence?: number,
-  textModel?: TrainedModelArtifact | null
+  textModel?: TrainedModelArtifact | null,
+  options?: { allowPixelScoringWhenUnclear?: boolean }
 ): ImagePredictionResult {
   const { cleanedText, correctionsApplied } = cleanOcrText(ocrText);
   const readability = assessOcrReadability(ocrText, cleanedText, ocrConfidence);
+  const allowFallback = Boolean(options?.allowPixelScoringWhenUnclear);
 
-  if (!readability.isReadable) {
+  if (!readability.isReadable && !allowFallback) {
     const reason = readability.unclearReason || 'OCR text is empty or too messy to read clearly.';
     return {
       predictedLabel: 'legitimate',
@@ -473,7 +522,7 @@ export function predictImageWithModel(
   }
 
   if (!imageModel) {
-    if (textModel && (textModel.datasetSize > 0 || textModel.vocabulary.length > 0)) {
+    if (readability.isReadable && textModel && (textModel.datasetSize > 0 || textModel.vocabulary.length > 0)) {
       const textPred = predictWithModel('', cleanedText, '', '', textModel);
       return {
         predictedLabel: textPred.predictedLabel,
@@ -490,6 +539,34 @@ export function predictImageWithModel(
         topContributors: textPred.topContributors
       };
     }
+    if (!readability.isReadable && allowFallback) {
+      const [redR = 0, yellowR = 0, blueR = 0, satR = 0, edgeR = 0, qrR = 0] = extractedFeatures;
+      const phishingRaw = redR * 0.35 + qrR * 0.45 + edgeR * 0.2;
+      const spamRaw = yellowR * 0.42 + satR * 0.43 + redR * 0.15;
+      const legitRaw = blueR * 0.48 + (1 - satR) * 0.32 + (1 - qrR) * 0.2;
+      const probs = softmax3([legitRaw * 3.0, spamRaw * 3.0, phishingRaw * 3.0]);
+      const predIdx = probs[0] >= probs[1] && probs[0] >= probs[2] ? 0 : probs[1] >= probs[2] ? 1 : 2;
+      const predictedLabel = CLASSES[predIdx];
+      return {
+        predictedLabel,
+        probabilities: {
+          legitimate: Number(probs[0].toFixed(4)),
+          spam: Number(probs[1].toFixed(4)),
+          phishing: Number(probs[2].toFixed(4))
+        },
+        spamScore: Math.min(99, Math.max(2, Math.round((probs[1] + probs[2]) * 100))),
+        phishingLikelihood: Math.min(99, Math.max(1, Math.round(probs[2] * 110))),
+        isCustomModel: false,
+        confidence: Math.round(probs[predIdx] * 100),
+        isUnclear: true,
+        clarityScore: readability.clarityScore,
+        unclearReason: readability.unclearReason || undefined,
+        cleanedOcrText: cleanedText,
+        ocrCorrections: correctionsApplied,
+        reasons: ['Scored from Canvas pixel telemetry (OCR text unavailable).'],
+        topContributors: []
+      };
+    }
     return scoreImageBaseline(extractedFeatures, ocrText, ocrConfidence);
   }
 
@@ -504,21 +581,25 @@ export function predictImageWithModel(
   const vec = vectorizeImageSample(extractedFeatures, cleanedText, vocabMap, imageModel.ocrIdf, visLen);
   const imgProbs = computeImageLogits(vec, imageModel.weights, imageModel.bias, visLen);
 
-  // Combine with unified Text classification rules/model on cleaned OCR text for consistency across both trainers
-  const textEval =
-    textModel && (textModel.datasetSize > 0 || textModel.vocabulary.length > 0)
-      ? predictWithModel('', cleanedText, '', '', textModel)
-      : scoreTextIntentBaseline('', cleanedText, '', '');
-
-  const probs: [number, number, number] = [
-    Number((imgProbs[0] * 0.55 + textEval.probabilities.legitimate * 0.45).toFixed(4)),
-    Number((imgProbs[1] * 0.55 + textEval.probabilities.spam * 0.45).toFixed(4)),
-    Number((imgProbs[2] * 0.55 + textEval.probabilities.phishing * 0.45).toFixed(4))
-  ];
-  const probSum = probs[0] + probs[1] + probs[2] || 1;
-  probs[0] /= probSum;
-  probs[1] /= probSum;
-  probs[2] /= probSum;
+  // When OCR text is readable, blend with unified text rules/model; otherwise rely on trained pixel weights
+  let probs: [number, number, number];
+  if (readability.isReadable) {
+    const textEval =
+      textModel && (textModel.datasetSize > 0 || textModel.vocabulary.length > 0)
+        ? predictWithModel('', cleanedText, '', '', textModel)
+        : scoreTextIntentBaseline('', cleanedText, '', '');
+    probs = [
+      Number((imgProbs[0] * 0.55 + textEval.probabilities.legitimate * 0.45).toFixed(4)),
+      Number((imgProbs[1] * 0.55 + textEval.probabilities.spam * 0.45).toFixed(4)),
+      Number((imgProbs[2] * 0.55 + textEval.probabilities.phishing * 0.45).toFixed(4))
+    ];
+    const probSum = probs[0] + probs[1] + probs[2] || 1;
+    probs[0] /= probSum;
+    probs[1] /= probSum;
+    probs[2] /= probSum;
+  } else {
+    probs = imgProbs;
+  }
 
   const predIdx = probs[0] >= probs[1] && probs[0] >= probs[2] ? 0 : probs[1] >= probs[2] ? 1 : 2;
   const predictedLabel = CLASSES[predIdx];

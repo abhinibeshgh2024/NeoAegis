@@ -157,19 +157,29 @@ export default function PerformanceMetrics({
       );
     }
 
-    // 2. Evaluate ONLY this user's own Image Assessments
+    // 2. Evaluate ONLY this user's own Image Assessments & Trainer Dataset Images
+    const seenImageIds = new Set<string>();
+    const seenImageNames = new Set<string>();
     if (currentUserUid) {
-      const assessedImages = loadUserImageAssessments(currentUserUid) || [];
       const trainerImages = loadUserTrainerImages(currentUserUid) || [];
-      for (const img of [...assessedImages, ...trainerImages]) {
-        const key = String(img.fileName || img.id || '').trim().toLowerCase();
-        if (!key || seenImages.has(key)) continue;
-        seenImages.add(key);
+      const assessedImages = loadUserImageAssessments(currentUserUid) || [];
+      // Prefer trainerImages (newest edited labels/OCR), then assessedImages
+      for (const img of [...trainerImages, ...assessedImages]) {
+        const idKey = img.id ? String(img.id).trim().toLowerCase() : '';
+        const nameKey = String(img.fileName || '').trim().toLowerCase();
+        const dedupKey = idKey || nameKey;
+        if (!dedupKey || seenImageIds.has(dedupKey) || seenImages.has(dedupKey)) continue;
+        seenImageIds.add(dedupKey);
+        seenImages.add(dedupKey);
+        if (nameKey) seenImageNames.add(nameKey);
 
         const pred = predictImageWithModel(
           img.extractedFeatures,
           img.ocrText,
-          activeModel?.imageUnit
+          resolvedModel?.imageUnit,
+          undefined,
+          resolvedModel,
+          { allowPixelScoringWhenUnclear: true }
         );
         const threatScore = Math.max(pred.spamScore, pred.phishingLikelihood);
         const correct = pred.predictedLabel === img.label;
@@ -177,7 +187,7 @@ export default function PerformanceMetrics({
         if (correct) imageCorrect++;
 
         cases.push({
-          id: img.id,
+          id: img.id || `img-${imageTotal}`,
           title: img.fileName || 'Uploaded Image',
           sourceType: 'Image',
           actual: img.label,
@@ -190,9 +200,11 @@ export default function PerformanceMetrics({
 
     for (const rec of records) {
       if (!isImageVaultRecord(rec) || !rec.groundTruthLabel) continue;
+      const baseRecId = String(rec.id || '').replace(/^imgscan-/, '').trim().toLowerCase();
       const cleanName = String(rec.subject || '').replace(/^\[Image Scan\]\s*/i, '').trim().toLowerCase();
-      if (!cleanName || seenImages.has(cleanName)) continue;
-      seenImages.add(cleanName);
+      if ((baseRecId && seenImageIds.has(baseRecId)) || (cleanName && seenImageNames.has(cleanName))) continue;
+      if (baseRecId) seenImageIds.add(baseRecId);
+      if (cleanName) seenImageNames.add(cleanName);
 
       const predictedLabel: EmailLabel =
         rec.metrics.phishingLikelihood >= 55

@@ -57,6 +57,7 @@ import {
   saveUserBatchReportMeta,
   saveUserBatchRows,
   saveUserImageAssessment,
+  saveUserImageAssessmentsList,
   saveUserTrainerImages,
   saveUserTrainerSamples,
   setActiveMlUserUid,
@@ -312,9 +313,22 @@ export default function App() {
       return reconstructedRecords[0] || null;
     });
 
-    const totalSaved = savedEmails.length + savedExports.length + cloudDatasetDocs.length;
+    const uniqueImgCount = mergeImagesByKey(
+      loadUserTrainerImages(uid) || [],
+      loadUserImageAssessments(uid)
+    ).length;
+    const localTrainerCount = loadUserTrainerSamples(uid).length;
+    const localBatchCount = loadUserBatchRows(uid).length;
+    const totalSaved =
+      savedEmails.length +
+      savedExports.length +
+      Math.max(cloudDatasetDocs.length, localTrainerCount) +
+      localBatchCount +
+      uniqueImgCount;
     setSavedDataCount(totalSaved);
-    setEmailsParsedCount(Math.max(stats.emailsParsedCount, reconstructedRecords.length));
+    setEmailsParsedCount(
+      Math.max(stats.emailsParsedCount, reconstructedRecords.length + uniqueImgCount)
+    );
     setVaultSyncTick(t => t + 1);
   };
 
@@ -1398,16 +1412,20 @@ export default function App() {
                 activeModel={activeModel}
                 modelVersion={modelVersion}
                 onSendToTrainer={async (imgSample) => {
-                  setIncomingImageSamples(prev => [imgSample, ...prev]);
+                  setIncomingImageSamples(prev => mergeImagesByKey([imgSample], prev));
                   if (currentUser) {
                     const existingImgs = loadUserTrainerImages(currentUser.uid) || [];
                     const mergedImgs = mergeImagesByKey([imgSample], existingImgs);
                     saveUserTrainerImages(currentUser.uid, mergedImgs);
                     saveUserImageAssessment(currentUser.uid, imgSample);
+                    const updatedAssessments = loadUserImageAssessments(currentUser.uid);
+                    const uniqueImgTotal = mergeImagesByKey(mergedImgs, updatedAssessments).length;
+                    setSavedDataCount(prev => Math.max(prev, emails.length + uniqueImgTotal));
+                    setVaultSyncTick(t => t + 1);
                     const idToken = await getFirebaseIdTokenSafely();
                     await syncUserWorkspaceToBackend(currentUser.uid, idToken, {
                       trainerImages: mergedImgs,
-                      imageAssessments: loadUserImageAssessments(currentUser.uid)
+                      imageAssessments: updatedAssessments
                     });
                     const synced = await contributeImagesToBackend(
                       currentUser.uid,
@@ -1418,16 +1436,32 @@ export default function App() {
                     );
                     if (synced.ok) {
                       handleCollectiveModelSynced(null, synced.stats);
+                      setVaultSyncTick(t => t + 1);
                     }
                   }
                   setPreferredTrainerUnit('image');
                 }}
-                onRecordImageAssessment={async (imgSample) => {
+                onRecordImageAssessment={async (imgSample, options) => {
                   if (currentUser) {
+                    const existingImgs = loadUserTrainerImages(currentUser.uid) || [];
+                    const mergedImgs = mergeImagesByKey([imgSample], existingImgs);
+                    saveUserTrainerImages(currentUser.uid, mergedImgs);
                     saveUserImageAssessment(currentUser.uid, imgSample);
+                    const updatedAssessments = loadUserImageAssessments(currentUser.uid);
+                    setIncomingImageSamples(prev => mergeImagesByKey([imgSample], prev));
+
+                    const uniqueImgTotal = mergeImagesByKey(mergedImgs, updatedAssessments).length;
+                    if (options?.isNewUpload) {
+                      const updatedStats = incrementUserEmailsParsed(currentUser.uid, 1);
+                      setEmailsParsedCount(updatedStats.emailsParsedCount);
+                    }
+                    setSavedDataCount(prev => Math.max(prev, emails.length + uniqueImgTotal));
+                    setVaultSyncTick(t => t + 1);
+
                     const idToken = await getFirebaseIdTokenSafely();
                     await syncUserWorkspaceToBackend(currentUser.uid, idToken, {
-                      imageAssessments: loadUserImageAssessments(currentUser.uid)
+                      trainerImages: mergedImgs,
+                      imageAssessments: updatedAssessments
                     });
                     const synced = await contributeImagesToBackend(
                       currentUser.uid,
@@ -1438,6 +1472,7 @@ export default function App() {
                     );
                     if (synced.ok) {
                       handleCollectiveModelSynced(null, synced.stats);
+                      setVaultSyncTick(t => t + 1);
                     }
                   }
                 }}
@@ -1503,6 +1538,39 @@ export default function App() {
                 onArchiveUploadedCsvEmails={handleArchiveTrainerCsvEmails}
                 collectiveStats={collectiveStats}
                 onCollectiveModelSynced={handleCollectiveModelSynced}
+                onImagesDatasetChanged={(updatedImgs, options) => {
+                  setIncomingImageSamples(updatedImgs);
+                  if (updatedImgs.length === 0) {
+                    saveUserImageAssessmentsList(currentUser.uid, []);
+                    getFirebaseIdTokenSafely().then(tok =>
+                      syncUserWorkspaceToBackend(currentUser.uid, tok, {
+                        trainerImages: [],
+                        imageAssessments: []
+                      })
+                    );
+                  } else {
+                    const currentAssessments = loadUserImageAssessments(currentUser.uid);
+                    const validIds = new Set(updatedImgs.map(i => i.id));
+                    const pruned = currentAssessments.filter(a => validIds.has(a.id));
+                    const mergedAssessments = mergeImagesByKey(updatedImgs, pruned);
+                    saveUserImageAssessmentsList(currentUser.uid, mergedAssessments);
+                    if (options?.addedCount && options.addedCount > 0) {
+                      const updatedStats = incrementUserEmailsParsed(currentUser.uid, options.addedCount);
+                      setEmailsParsedCount(updatedStats.emailsParsedCount);
+                    }
+                    setSavedDataCount(prev => Math.max(prev, emails.length + updatedImgs.length));
+                    getFirebaseIdTokenSafely().then(tok =>
+                      syncUserWorkspaceToBackend(currentUser.uid, tok, {
+                        imageAssessments: mergedAssessments
+                      })
+                    );
+                  }
+                  setVaultSyncTick(t => t + 1);
+                }}
+                onTextDatasetChanged={(updatedSamples) => {
+                  setIncomingEmailSamples(updatedSamples);
+                  setVaultSyncTick(t => t + 1);
+                }}
                 syncTick={vaultSyncTick}
               />
             )}

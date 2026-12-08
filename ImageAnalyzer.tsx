@@ -16,6 +16,7 @@ import {
   TrainedModelArtifact
 } from './types';
 import {
+  compactImageDataUrl,
   computeOcrKeywordRisk,
   extractImageTelemetryFromSource,
   predictImageWithModel
@@ -38,7 +39,7 @@ interface ImageAnalyzerProps {
   modelVersion?: number;
   onSendToTrainer?: (sample: ImageTrainingSample) => void;
   onSaveScanToVault?: (record: EmailRecord) => void;
-  onRecordImageAssessment?: (sample: ImageTrainingSample) => void;
+  onRecordImageAssessment?: (sample: ImageTrainingSample, options?: { isNewUpload?: boolean }) => void;
 }
 
 export default function ImageAnalyzer({
@@ -158,6 +159,7 @@ export default function ImageAnalyzer({
         const ocrRes = await extractTextWithLocalOcr(urlStr);
         const extractedText = ocrRes.cleanedText || ocrRes.rawText;
         const analyzed = await extractImageTelemetryFromSource(urlStr, extractedText, file.size);
+        const storedDataUrl = await compactImageDataUrl(urlStr);
         const initialPred = predictImageWithModel(
           analyzed.extractedFeatures,
           extractedText,
@@ -166,14 +168,18 @@ export default function ImageAnalyzer({
           activeModel
         );
 
+        const resolvedLabel: EmailLabel = initialPred.isUnclear
+          ? feedbackLabel
+          : initialPred.predictedLabel;
+
         const uploadedSample: ImageTrainingSample = {
           id: `img-up-${Date.now()}`,
           fileName: file.name,
-          dataUrl: urlStr,
+          dataUrl: storedDataUrl,
           width: analyzed.width,
           height: analyzed.height,
           ocrText: extractedText,
-          label: initialPred.predictedLabel,
+          label: resolvedLabel,
           source: 'inspector',
           extractedFeatures: analyzed.extractedFeatures,
           telemetry: analyzed.telemetry
@@ -182,16 +188,14 @@ export default function ImageAnalyzer({
         setActiveSample(uploadedSample);
         setOcrDraft(extractedText);
         setOcrConfidence(ocrRes.ocrConfidence);
-        setFeedbackLabel(initialPred.predictedLabel);
+        setFeedbackLabel(resolvedLabel);
         setPrediction(initialPred);
-        await persistInspectorState(uploadedSample, extractedText, initialPred.predictedLabel);
-        if (!initialPred.isUnclear) {
-          onRecordImageAssessment?.(uploadedSample);
-        }
+        await persistInspectorState(uploadedSample, extractedText, resolvedLabel);
+        onRecordImageAssessment?.(uploadedSample, { isNewUpload: true });
         setActionBanner(
           initialPred.isUnclear
-            ? `Uploaded "${file.name}". ${initialPred.unclearReason}`
-            : `Extracted OCR text & analyzed "${file.name}" as ${initialPred.predictedLabel.toUpperCase()} (${initialPred.confidence}% confidence).`
+            ? `Saved "${file.name}" to your Image Dataset & Performance count (${initialPred.unclearReason || 'OCR text unclear — set its category label above if needed'}).`
+            : `Extracted OCR text, saved "${file.name}" to your Image Dataset & analyzed as ${initialPred.predictedLabel.toUpperCase()} (${initialPred.confidence}% confidence).`
         );
       } catch (err) {
         setActionBanner(err instanceof Error ? err.message : 'Unable to parse uploaded image pixels.');
@@ -236,9 +240,12 @@ export default function ImageAnalyzer({
       setActiveSample(refreshedSample);
       setPrediction(nextPred);
       await persistInspectorState(refreshedSample, effectiveText, feedbackLabel);
-      if (!nextPred.isUnclear) {
-        onRecordImageAssessment?.(refreshedSample);
-      }
+      onRecordImageAssessment?.(refreshedSample, { isNewUpload: false });
+      setActionBanner(
+        nextPred.isUnclear
+          ? `Updated "${activeSample.fileName}" in dataset. ${nextPred.unclearReason}`
+          : `Re-scored "${activeSample.fileName}" as ${nextPred.predictedLabel.toUpperCase()} (${nextPred.confidence}% confidence) & updated dataset.`
+      );
     } finally {
       setAnalyzing(false);
     }
@@ -248,14 +255,14 @@ export default function ImageAnalyzer({
     if (!activeSample || !onSendToTrainer) return;
     const payload: ImageTrainingSample = {
       ...activeSample,
-      id: `insp-${Date.now()}`,
+      id: activeSample.id || `insp-${Date.now()}`,
       ocrText: ocrDraft,
       label: feedbackLabel,
       source: 'inspector'
     };
     onSendToTrainer(payload);
-    onRecordImageAssessment?.(payload);
-    setActionBanner(`Staged "${activeSample.fileName}" labeled as ${feedbackLabel.toUpperCase()} in Trainer.`);
+    onRecordImageAssessment?.(payload, { isNewUpload: false });
+    setActionBanner(`Staged "${activeSample.fileName}" labeled as ${feedbackLabel.toUpperCase()} in Image Trainer.`);
   };
 
   const handleLogToVault = () => {
@@ -269,7 +276,7 @@ export default function ImageAnalyzer({
     const combinedPhish = Math.max(baseAnalysis.metrics.phishingLikelihood, prediction.phishingLikelihood);
 
     const record: EmailRecord = {
-      id: `imgscan-${Date.now()}`,
+      id: `imgscan-${activeSample.id}`,
       subject: `[Image Scan] ${activeSample.fileName}`,
       sender: 'image-telemetry@neoaegis.local',
       recipient: 'analyst@neoaegis.local',
@@ -294,14 +301,17 @@ export default function ImageAnalyzer({
     };
 
     onSaveScanToVault(record);
-    onRecordImageAssessment?.({
-      ...activeSample,
-      id: record.id,
-      ocrText: ocrDraft,
-      label: feedbackLabel,
-      source: 'inspector'
-    });
-    setActionBanner(`Logged visual scan "${activeSample.fileName}" to your Profile Vault.`);
+    onRecordImageAssessment?.(
+      {
+        ...activeSample,
+        id: activeSample.id,
+        ocrText: ocrDraft,
+        label: feedbackLabel,
+        source: 'inspector'
+      },
+      { isNewUpload: false }
+    );
+    setActionBanner(`Logged visual scan "${activeSample.fileName}" to your Profile Vault & Image Dataset.`);
   };
 
   const colorRiskPct = activeSample
@@ -386,16 +396,16 @@ export default function ImageAnalyzer({
                 <span className="font-medium text-slate-800">Workflow Actions</span>
                 <select
                   value={feedbackLabel}
-                  onChange={e => {
-                    const nextLbl = e.target.value as EmailLabel;
-                    setFeedbackLabel(nextLbl);
-                    if (activeSample) {
-                      const updatedSample = { ...activeSample, label: nextLbl };
-                      setActiveSample(updatedSample);
-                      persistInspectorState(updatedSample, ocrDraft, nextLbl);
-                      onRecordImageAssessment?.({ ...updatedSample, ocrText: ocrDraft });
-                    }
-                  }}
+                    onChange={e => {
+                      const nextLbl = e.target.value as EmailLabel;
+                      setFeedbackLabel(nextLbl);
+                      if (activeSample) {
+                        const updatedSample = { ...activeSample, label: nextLbl, ocrText: ocrDraft };
+                        setActiveSample(updatedSample);
+                        persistInspectorState(updatedSample, ocrDraft, nextLbl);
+                        onRecordImageAssessment?.(updatedSample, { isNewUpload: false });
+                      }
+                    }}
                   aria-label="Ground truth label for training"
                   className="bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-lg text-xs font-medium capitalize cursor-pointer"
                 >

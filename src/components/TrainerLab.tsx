@@ -57,6 +57,7 @@ import {
 } from '../lib/firebase';
 import { analyzeEmailWithModel } from '../../spamEngine';
 import {
+  compactImageDataUrl,
   extractImageTelemetryFromSource,
   predictImageWithModel,
   trainImageClassifier
@@ -73,6 +74,8 @@ interface TrainerLabProps {
   onArchiveUploadedCsvEmails?: (samples: TrainingSample[]) => void;
   collectiveStats?: CollectiveBackendStats | null;
   onCollectiveModelSynced?: (model: TrainedModelArtifact | null, stats: CollectiveBackendStats | null) => void;
+  onImagesDatasetChanged?: (images: ImageTrainingSample[], options?: { addedCount?: number }) => void;
+  onTextDatasetChanged?: (samples: TrainingSample[]) => void;
   syncTick?: number;
 }
 
@@ -121,6 +124,8 @@ export default function TrainerLab({
   onArchiveUploadedCsvEmails,
   collectiveStats,
   onCollectiveModelSynced,
+  onImagesDatasetChanged,
+  onTextDatasetChanged,
   syncTick = 0
 }: TrainerLabProps) {
   // Active Unit Mode inside Trainer: Text & Header Unit vs Image Training Unit
@@ -227,11 +232,13 @@ export default function TrainerLab({
       setLiveImageHistory([]);
     } else {
       setSamples(prev => {
+        if (hydratedSamples.length === 0 && prev.length === 0) return prev;
         const merged = mergeSamplesByKey(prev, hydratedSamples);
         saveUserTrainerSamples(currentUserUid, merged);
         return merged;
       });
       setImageSamples(prev => {
+        if (hydratedImages.length === 0 && prev.length === 0) return prev;
         const merged = mergeImagesByKey(prev, hydratedImages);
         saveUserTrainerImages(currentUserUid, merged);
         return merged;
@@ -687,10 +694,11 @@ export default function TrainerLab({
         }
 
         const parsed = await extractImageTelemetryFromSource(dataUrl, resolvedOcr, file.size);
+        const storedDataUrl = await compactImageDataUrl(dataUrl);
         added.push({
           id: `img-train-${Date.now()}-${idx}`,
           fileName: file.name,
-          dataUrl,
+          dataUrl: storedDataUrl,
           width: parsed.width,
           height: parsed.height,
           ocrText: resolvedOcr,
@@ -708,6 +716,7 @@ export default function TrainerLab({
       const nextImages = mergeImagesByKey(added, imageSamples);
       setImageSamples(nextImages);
       saveUserTrainerImages(currentUserUid, nextImages);
+      onImagesDatasetChanged?.(nextImages, { addedCount: added.length });
       setUploadImageOcr('');
       const idToken = await getFirebaseIdTokenSafely();
       await syncUserWorkspaceToBackend(currentUserUid, idToken, {
@@ -730,7 +739,7 @@ export default function TrainerLab({
       }
       setStatusMessage({
         type: 'success',
-        text: `Ingested ${added.length} labeled image(s) (${uploadImageLabel}) with real Canvas pixel features extracted${backendImgRes.ok && backendImgRes.stats ? ` & contributed to Collective Vision Engine (${backendImgRes.stats.totalCombinedImages} shared feature vectors)` : ''}.${failedCount ? ` (${failedCount} skipped)` : ''}`
+        text: `Ingested ${added.length} labeled image(s) (${uploadImageLabel}) into your Image Dataset & Performance metrics${backendImgRes.ok && backendImgRes.stats ? ` · Collective Vision Corpus: ${backendImgRes.stats.totalCombinedImages} shared feature vectors` : ''}.${failedCount ? ` (${failedCount} skipped)` : ''}`
       });
     } else if (failedCount > 0) {
       setStatusMessage({
@@ -840,6 +849,7 @@ export default function TrainerLab({
     const updatedList = imageSamples.map(s => (s.id === id ? { ...s, label: updatedLabel } : s));
     setImageSamples(updatedList);
     saveUserTrainerImages(currentUserUid, updatedList);
+    onImagesDatasetChanged?.(updatedList);
     const changed = updatedList.find(s => s.id === id);
     getFirebaseIdTokenSafely().then(idToken => {
       syncUserWorkspaceToBackend(currentUserUid, idToken, { trainerImages: updatedList });
@@ -856,33 +866,39 @@ export default function TrainerLab({
   const handleUpdateImageOcr = async (id: string, newOcr: string) => {
     const target = imageSamples.find(s => s.id === id);
     if (!target) return;
+    let updatedList: ImageTrainingSample[];
     try {
       const refreshed = await extractImageTelemetryFromSource(
         target.dataUrl,
         newOcr,
         target.telemetry.fileSizeKb * 1024
       );
-      setImageSamples(prev =>
-        prev.map(s =>
-          s.id === id
-            ? {
-                ...s,
-                ocrText: newOcr,
-                extractedFeatures: refreshed.extractedFeatures,
-                telemetry: refreshed.telemetry
-              }
-            : s
-        )
+      updatedList = imageSamples.map(s =>
+        s.id === id
+          ? {
+              ...s,
+              ocrText: newOcr,
+              extractedFeatures: refreshed.extractedFeatures,
+              telemetry: refreshed.telemetry
+            }
+          : s
       );
     } catch {
-      setImageSamples(prev => prev.map(s => (s.id === id ? { ...s, ocrText: newOcr } : s)));
+      updatedList = imageSamples.map(s => (s.id === id ? { ...s, ocrText: newOcr } : s));
     }
+    setImageSamples(updatedList);
+    saveUserTrainerImages(currentUserUid, updatedList);
+    onImagesDatasetChanged?.(updatedList);
+    getFirebaseIdTokenSafely().then(idToken =>
+      syncUserWorkspaceToBackend(currentUserUid, idToken, { trainerImages: updatedList })
+    );
   };
 
   const handleRemoveImageSample = (id: string) => {
     const nextList = imageSamples.filter(s => s.id !== id);
     setImageSamples(nextList);
     saveUserTrainerImages(currentUserUid, nextList);
+    onImagesDatasetChanged?.(nextList);
     getFirebaseIdTokenSafely().then(idToken =>
       syncUserWorkspaceToBackend(currentUserUid, idToken, { trainerImages: nextList })
     );
@@ -968,11 +984,12 @@ export default function TrainerLab({
         smoothingLambda,
         epochs
       });
-      onCollectiveModelSynced?.(res.model, res.stats);
-      setLiveHistory(res.model.history || []);
+      onCollectiveModelSynced?.(loadUserTrainedModel(currentUserUid) || res.model, res.stats);
+      if (res.model?.history) setLiveHistory(res.model.history);
+      if (res.imageUnit?.history) setLiveImageHistory(res.imageUnit.history);
       setStatusMessage({
         type: 'success',
-        text: `Shared Software Model trained across ${res.stats.totalCombinedEmails.toLocaleString()} combined emails from ${res.stats.contributorCount} user(s) -> ${(res.model.evaluation.accuracy * 100).toFixed(1)}% held-out accuracy (${res.model.vocabularySize} tokens).`
+        text: `Shared Software Model trained across ${res.stats.totalCombinedEmails.toLocaleString()} combined email(s) and ${(res.stats.totalCombinedImages ?? 0).toLocaleString()} image(s) from ${res.stats.contributorCount} user(s)${res.model ? ` · Text Acc: ${(res.model.evaluation.accuracy * 100).toFixed(1)}%` : ''}${res.imageUnit ? ` · Image Acc: ${(res.imageUnit.evaluation.accuracy * 100).toFixed(1)}%` : ''}.`
       });
     } catch (err: any) {
       setStatusMessage({
@@ -1300,6 +1317,8 @@ export default function TrainerLab({
                 <strong className={activeImageUnit ? 'text-[#137333]' : 'text-[#1a73e8]'}>
                   {activeImageUnit
                     ? `Trained on ${activeImageUnit.datasetSize} imgs (${(activeImageUnit.evaluation.accuracy * 100).toFixed(1)}% Acc)`
+                    : imageSamples.length > 0
+                    ? `${imageSamples.length} staged (${Math.max(0, 4 - imageSamples.length)} more needed to train)`
                     : 'Baseline Pixel Heuristics'}
                 </strong>
               </span>
@@ -1449,7 +1468,11 @@ export default function TrainerLab({
           <button
             type="button"
             onClick={handleRetrainCollectiveModel}
-            disabled={isRetrainingCollective || (collectiveStats?.totalCombinedEmails ?? 0) < 4}
+            disabled={
+              isRetrainingCollective ||
+              ((collectiveStats?.totalCombinedEmails ?? 0) < 4 &&
+                (collectiveStats?.totalCombinedImages ?? 0) < 4)
+            }
             className="px-4 py-2 bg-[#1a73e8] hover:bg-[#1557b0] disabled:opacity-45 text-white rounded-full text-xs font-medium transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             id="train-collective-backend-btn"
           >
@@ -2000,7 +2023,14 @@ export default function TrainerLab({
                   {samples.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => setSamples([])}
+                      onClick={() => {
+                        setSamples([]);
+                        saveUserTrainerSamples(currentUserUid, []);
+                        onTextDatasetChanged?.([]);
+                        getFirebaseIdTokenSafely().then(tok =>
+                          syncUserWorkspaceToBackend(currentUserUid, tok, { trainerSamples: [] })
+                        );
+                      }}
                       className="px-3 py-2 bg-white hover:bg-[#fce8e6] text-[#d93025] border border-[#dadce0] text-xs font-medium rounded-full transition cursor-pointer whitespace-nowrap shrink-0"
                     >
                       Clear All
@@ -2508,7 +2538,14 @@ export default function TrainerLab({
                   {imageSamples.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => setImageSamples([])}
+                      onClick={() => {
+                        setImageSamples([]);
+                        saveUserTrainerImages(currentUserUid, []);
+                        onImagesDatasetChanged?.([]);
+                        getFirebaseIdTokenSafely().then(tok =>
+                          syncUserWorkspaceToBackend(currentUserUid, tok, { trainerImages: [] })
+                        );
+                      }}
                       className="px-3 py-2 bg-white hover:bg-[#fce8e6] text-[#d93025] border border-[#dadce0] text-xs font-medium rounded-full transition cursor-pointer whitespace-nowrap shrink-0"
                     >
                       Clear Images

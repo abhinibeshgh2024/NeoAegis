@@ -733,35 +733,64 @@ async function startServer() {
   app.post('/api/model/train-collective', requireAuthorizedUid, async (req: Request, res: Response) => {
     try {
       const corpus = readCombinedCorpus();
-      if (corpus.length < 4) {
+      const imageCorpus = readCombinedImageCorpus();
+      if (corpus.length < 4 && imageCorpus.length < 4) {
         res.status(400).json({
-          error: `Collective backend dataset has ${corpus.length} email(s). At least 4 combined emails are required to train.`,
-          stats: buildAggregateStats(corpus, readCollectiveModel())
+          error: `Collective backend dataset has ${corpus.length} email(s) and ${imageCorpus.length} image(s). At least 4 emails or 4 images are required to train.`,
+          stats: buildAggregateStats(corpus, readCollectiveModel(), imageCorpus, readCollectiveImageModel())
         });
         return;
       }
 
-      const trainingSamples: TrainingSample[] = corpus.map((entry, idx) => ({
-        id: `col-${idx + 1}`,
-        subject: entry.subject,
-        body: entry.body,
-        sender: entry.sender,
-        rawHeaders: entry.rawHeaders,
-        label: entry.label,
-        granularTier: entry.granularTier,
-        source: 'upload'
-      }));
-
       const hyperparams = clampHyperparams(req.body?.hyperparameters);
-      const trained = await trainClassifierCore(trainingSamples, 'collective-backend', hyperparams);
-      const sanitizedModel = writeCollectiveModel(trained);
-      const imageUnit = readCollectiveImageModel();
+      let sanitizedModel = readCollectiveModel();
+      if (corpus.length >= 4) {
+        const trainingSamples: TrainingSample[] = corpus.map((entry, idx) => ({
+          id: `col-${idx + 1}`,
+          subject: entry.subject,
+          body: entry.body,
+          sender: entry.sender,
+          rawHeaders: entry.rawHeaders,
+          label: entry.label,
+          granularTier: entry.granularTier,
+          source: 'upload'
+        }));
+        const trained = await trainClassifierCore(trainingSamples, 'collective-backend', hyperparams);
+        sanitizedModel = writeCollectiveModel(trained);
+      }
+
+      let imageUnit = readCollectiveImageModel();
+      if (imageCorpus.length >= 4) {
+        const trainingImages: ImageTrainingSample[] = imageCorpus.map((entry, idx) => ({
+          id: `colimg-${idx + 1}`,
+          fileName: `vector_${idx + 1}.png`,
+          dataUrl: '',
+          width: 96,
+          height: 96,
+          ocrText: entry.ocrText,
+          label: entry.label,
+          source: 'upload',
+          extractedFeatures: entry.extractedFeatures,
+          telemetry: {
+            colorSpectrum: { red: 0, green: 0, blue: 0, yellow: 0 },
+            saturationSpike: Math.round((entry.extractedFeatures[3] || 0) * 100),
+            edgeTextDensity: Math.round((entry.extractedFeatures[4] || 0) * 100),
+            qrPatternScore: Math.round((entry.extractedFeatures[5] || 0) * 100),
+            qrCodeDetected: (entry.extractedFeatures[5] || 0) >= 0.48,
+            quantizedEntropy: Math.round((entry.extractedFeatures[6] || 0) * 100),
+            aspectRatio: 1,
+            fileSizeKb: 1
+          }
+        }));
+        const trainedImg = await trainImageClassifier(trainingImages, hyperparams);
+        imageUnit = writeCollectiveImageModel(trainedImg);
+      }
 
       res.json({
         ok: true,
         model: sanitizedModel,
         imageUnit,
-        stats: buildAggregateStats(corpus, sanitizedModel)
+        stats: buildAggregateStats(corpus, sanitizedModel, imageCorpus, imageUnit)
       });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Collective backend training failed.' });

@@ -79,6 +79,9 @@ let inMemoryCollectiveModel: TrainedModelArtifact | null = null;
 let inMemoryCollectiveImageUnit: TrainedImageModelArtifact | null = null;
 const inMemoryTrainerSamplesByUid = new Map<string, TrainingSample[]>();
 const inMemoryBatchRowsByUid = new Map<string, any[]>();
+const inMemoryTrainerImagesByUid = new Map<string, ImageTrainingSample[]>();
+const inMemoryImageAssessmentsByUid = new Map<string, ImageTrainingSample[]>();
+const inMemoryActiveInspectorByUid = new Map<string, PersistedInspectorState | null>();
 const MAX_LOCALSTORAGE_SNAPSHOT = 250;
 
 export function setActiveMlUserUid(uid: string | null): void {
@@ -346,72 +349,103 @@ export function saveUserTrainerSamples(uid: string, samples: TrainingSample[]): 
 
 export function loadUserTrainerImages(uid?: string | null): ImageTrainingSample[] | null {
   const targetUid = uid !== undefined ? uid : activeMlUserUid;
-  if (!targetUid || typeof window === 'undefined') return null;
+  if (!targetUid) return null;
+  const cached = inMemoryTrainerImagesByUid.get(targetUid);
+  if (cached) return cached;
+  if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(`neoaegis_trainer_images_${targetUid}`);
     if (raw === null) return null;
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : null;
+    if (!Array.isArray(parsed)) return null;
+    inMemoryTrainerImagesByUid.set(targetUid, parsed);
+    return parsed;
   } catch {
     return null;
   }
 }
 
 export function saveUserTrainerImages(uid: string, images: ImageTrainingSample[]): void {
-  if (!uid || typeof window === 'undefined') return;
+  if (!uid) return;
+  inMemoryTrainerImagesByUid.set(uid, images);
+  if (typeof window === 'undefined') return;
+
+  // Persist complete image dataset (including full dataUrls) asynchronously in IndexedDB
+  if (images.length === 0) {
+    void idbDelete(`trainer_images_${uid}`);
+  } else {
+    void idbSet(`trainer_images_${uid}`, images);
+  }
+
+  // Keep lightweight snapshot in localStorage so synchronous startup has metadata without QuotaExceededError
   const key = `neoaegis_trainer_images_${uid}`;
   try {
-    window.localStorage.setItem(key, JSON.stringify(images));
+    const stripped = images.map((img, idx) =>
+      idx < 2 && (img.dataUrl?.length || 0) < 180000 ? img : { ...img, dataUrl: '' }
+    );
+    window.localStorage.setItem(key, JSON.stringify(stripped));
   } catch {
-    // Fallback if large base64 dataUrls hit browser 5MB quota: keep recent thumbnails + strip heavy blobs on older items
     try {
-      const compacted = images.map((img, idx) =>
-        idx < 4 ? img : { ...img, dataUrl: '' }
-      );
-      window.localStorage.setItem(key, JSON.stringify(compacted));
-    } catch {
-      try {
-        const stripped = images.map(img => ({ ...img, dataUrl: '' }));
-        window.localStorage.setItem(key, JSON.stringify(stripped));
-      } catch (err) {
-        console.warn('Unable to persist trainer image dataset (storage quota):', err);
-      }
+      const strippedAll = images.map(img => ({ ...img, dataUrl: '' }));
+      window.localStorage.setItem(key, JSON.stringify(strippedAll));
+    } catch (err) {
+      console.warn('Unable to persist trainer image snapshot to localStorage (IndexedDB retains full copy):', err);
     }
   }
 }
 
 export function loadUserImageAssessments(uid?: string | null): ImageTrainingSample[] {
   const targetUid = uid !== undefined ? uid : activeMlUserUid;
-  if (!targetUid || typeof window === 'undefined') return [];
+  if (!targetUid) return [];
+  const cached = inMemoryImageAssessmentsByUid.get(targetUid);
+  if (cached) return cached;
+  if (typeof window === 'undefined') return [];
   try {
     const raw = window.localStorage.getItem(`neoaegis_image_assessments_${targetUid}`);
     if (raw === null) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    inMemoryImageAssessmentsByUid.set(targetUid, list);
+    return list;
   } catch {
     return [];
   }
 }
 
-export function saveUserImageAssessment(uid: string, sample: ImageTrainingSample): void {
-  if (!uid || typeof window === 'undefined') return;
+export function saveUserImageAssessmentsList(uid: string, assessments: ImageTrainingSample[]): void {
+  if (!uid) return;
+  const normalized = assessments.slice(0, 500).map(s => ({ ...s, dataUrl: '' }));
+  inMemoryImageAssessmentsByUid.set(uid, normalized);
+  if (typeof window === 'undefined') return;
+
+  if (normalized.length === 0) {
+    void idbDelete(`image_assessments_${uid}`);
+  } else {
+    void idbSet(`image_assessments_${uid}`, normalized);
+  }
+
   try {
-    const existing = loadUserImageAssessments(uid);
-    // Strip heavy base64 dataUrl in lightweight telemetry assessment log to prevent quota issues
-    const lightSample: ImageTrainingSample = {
-      ...sample,
-      dataUrl: ''
-    };
-    const filtered = existing.filter(
-      e => e.id !== lightSample.id && e.fileName.toLowerCase() !== lightSample.fileName.toLowerCase()
-    );
     window.localStorage.setItem(
       `neoaegis_image_assessments_${uid}`,
-      JSON.stringify([lightSample, ...filtered].slice(0, 200))
+      JSON.stringify(normalized.slice(0, 200))
     );
   } catch (err) {
-    console.warn('Unable to persist image assessment telemetry:', err);
+    console.warn('Unable to persist image assessment snapshot to localStorage:', err);
   }
+}
+
+export function saveUserImageAssessment(uid: string, sample: ImageTrainingSample): void {
+  if (!uid) return;
+  const existing = loadUserImageAssessments(uid);
+  const lightSample: ImageTrainingSample = {
+    ...sample,
+    dataUrl: ''
+  };
+  const filtered = existing.filter(e => {
+    if (lightSample.id && e.id === lightSample.id) return false;
+    return true;
+  });
+  saveUserImageAssessmentsList(uid, [lightSample, ...filtered]);
 }
 
 export interface PersistedInspectorState {
@@ -422,36 +456,57 @@ export interface PersistedInspectorState {
 
 export function loadUserActiveInspectorImage(uid?: string | null): PersistedInspectorState | null {
   const targetUid = uid !== undefined ? uid : activeMlUserUid;
-  if (!targetUid || typeof window === 'undefined') return null;
+  if (!targetUid) return null;
+  if (inMemoryActiveInspectorByUid.has(targetUid)) {
+    return inMemoryActiveInspectorByUid.get(targetUid) || null;
+  }
+  if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(`neoaegis_active_inspector_${targetUid}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PersistedInspectorState;
-    return parsed && parsed.sample ? parsed : null;
+    if (parsed && parsed.sample) {
+      inMemoryActiveInspectorByUid.set(targetUid, parsed);
+      return parsed;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
 export function saveUserActiveInspectorImage(uid: string, state: PersistedInspectorState | null): void {
-  if (!uid || typeof window === 'undefined') return;
+  if (!uid) return;
+  inMemoryActiveInspectorByUid.set(uid, state);
+  if (typeof window === 'undefined') return;
   const key = `neoaegis_active_inspector_${uid}`;
-  try {
-    if (!state) {
+  if (!state) {
+    void idbDelete(`active_inspector_${uid}`);
+    try {
       window.localStorage.removeItem(key);
-      return;
+    } catch {
+      // ignore
     }
-    window.localStorage.setItem(key, JSON.stringify(state));
+    return;
+  }
+  void idbSet(`active_inspector_${uid}`, state);
+  try {
+    if ((state.sample?.dataUrl?.length || 0) <= 450000) {
+      window.localStorage.setItem(key, JSON.stringify(state));
+    } else {
+      window.localStorage.setItem(
+        key,
+        JSON.stringify({ ...state, sample: { ...state.sample, dataUrl: '' } })
+      );
+    }
   } catch {
-    if (state) {
-      try {
-        window.localStorage.setItem(
-          key,
-          JSON.stringify({ ...state, sample: { ...state.sample, dataUrl: '' } })
-        );
-      } catch {
-        // ignore quota errors
-      }
+    try {
+      window.localStorage.setItem(
+        key,
+        JSON.stringify({ ...state, sample: { ...state.sample, dataUrl: '' } })
+      );
+    } catch {
+      // IndexedDB retains the full state
     }
   }
 }
@@ -501,9 +556,12 @@ export function saveUserBatchRows(uid: string, rows: any[]): void {
 
 export async function hydrateUserLargeDatasetsFromIdb(uid: string): Promise<void> {
   if (!uid || typeof window === 'undefined') return;
-  const [idbTrainer, idbBatch] = await Promise.all([
+  const [idbTrainer, idbBatch, idbImages, idbAssessments, idbInspector] = await Promise.all([
     idbGet<TrainingSample[]>(`trainer_text_${uid}`),
-    idbGet<any[]>(`batch_csv_${uid}`)
+    idbGet<any[]>(`batch_csv_${uid}`),
+    idbGet<ImageTrainingSample[]>(`trainer_images_${uid}`),
+    idbGet<ImageTrainingSample[]>(`image_assessments_${uid}`),
+    idbGet<PersistedInspectorState>(`active_inspector_${uid}`)
   ]);
   if (Array.isArray(idbTrainer) && idbTrainer.length > 0) {
     const mergedTrainer = mergeSamplesByKey(loadUserTrainerSamples(uid), idbTrainer);
@@ -512,6 +570,20 @@ export async function hydrateUserLargeDatasetsFromIdb(uid: string): Promise<void
   if (Array.isArray(idbBatch) && idbBatch.length > 0) {
     const mergedBatch = mergeBatchRowsByKey(loadUserBatchRows(uid), idbBatch);
     inMemoryBatchRowsByUid.set(uid, mergedBatch);
+  }
+  if (Array.isArray(idbImages) && idbImages.length > 0) {
+    const mergedImages = mergeImagesByKey(loadUserTrainerImages(uid) || [], idbImages);
+    inMemoryTrainerImagesByUid.set(uid, mergedImages);
+  }
+  if (Array.isArray(idbAssessments) && idbAssessments.length > 0) {
+    const mergedAssessments = mergeImagesByKey(loadUserImageAssessments(uid), idbAssessments);
+    inMemoryImageAssessmentsByUid.set(uid, mergedAssessments);
+  }
+  if (idbInspector && idbInspector.sample) {
+    const existingInsp = loadUserActiveInspectorImage(uid);
+    if (!existingInsp || (!existingInsp.sample.dataUrl && idbInspector.sample.dataUrl)) {
+      inMemoryActiveInspectorByUid.set(uid, idbInspector);
+    }
   }
 }
 
@@ -568,13 +640,26 @@ export function mergeImagesByKey(
   primary: ImageTrainingSample[],
   secondary: ImageTrainingSample[]
 ): ImageTrainingSample[] {
-  const seen = new Set<string>();
+  const byKey = new Map<string, number>();
   const merged: ImageTrainingSample[] = [];
   for (const img of [...primary, ...secondary]) {
     if (!img) continue;
-    const key = String(img.id || img.fileName || '').trim().toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
+    const key = img.id
+      ? `id:${String(img.id).trim().toLowerCase()}`
+      : `name:${String(img.fileName || '').trim().toLowerCase()}`;
+    if (!key || key === 'id:' || key === 'name:') continue;
+    const existingIdx = byKey.get(key);
+    if (existingIdx !== undefined) {
+      const existing = merged[existingIdx];
+      if (!existing.dataUrl && img.dataUrl) {
+        merged[existingIdx] = { ...existing, dataUrl: img.dataUrl };
+      }
+      if (!existing.ocrText && img.ocrText) {
+        merged[existingIdx] = { ...merged[existingIdx], ocrText: img.ocrText };
+      }
+      continue;
+    }
+    byKey.set(key, merged.length);
     merged.push(img);
   }
   return merged;
@@ -935,20 +1020,24 @@ export async function retrainCollectiveModelOnBackend(
   uid: string,
   idToken: string | null,
   hyperparameters: TrainingHyperparams
-): Promise<{ model: TrainedModelArtifact; stats: CollectiveBackendStats }> {
+): Promise<{
+  model: TrainedModelArtifact | null;
+  imageUnit: TrainedImageModelArtifact | null;
+  stats: CollectiveBackendStats;
+}> {
   const res = await fetch('/api/model/train-collective', {
     method: 'POST',
     headers: buildBackendHeaders(uid, idToken),
     body: JSON.stringify({ hyperparameters })
   });
   const data = await res.json();
-  if (!res.ok || !data?.model) {
+  if (!res.ok || (!data?.model && !data?.imageUnit)) {
     throw new Error(data?.error || 'Collective backend training failed.');
   }
-  const sanitized = sanitizeCollectiveModelArtifact(data.model);
-  const imageUnit = data?.imageUnit ? sanitizeCollectiveImageModelArtifact(data.imageUnit) : undefined;
+  const sanitized = data?.model ? sanitizeCollectiveModelArtifact(data.model) : null;
+  const imageUnit = data?.imageUnit ? sanitizeCollectiveImageModelArtifact(data.imageUnit) : null;
   saveCollectiveBackendModelCache(sanitized, data.stats, imageUnit);
-  return { model: sanitized, stats: data.stats };
+  return { model: sanitized, imageUnit, stats: data.stats };
 }
 
 export interface RemoteUserWorkspace {
