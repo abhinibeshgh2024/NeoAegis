@@ -4,7 +4,7 @@
  */
 
 import { SpamMetrics, LocalPredictionResult, TrainedModelArtifact } from './types';
-import { loadUserTrainedModel, predictWithModel } from './src/lib/localMlEngine';
+import { loadUserTrainedModel, predictWithModel, scoreTextIntentBaseline } from './src/lib/localMlEngine';
 
 // Large static lists of rules & weights
 const SPAM_KEYWORDS_FINANCIAL = [
@@ -264,6 +264,8 @@ export function analyzeEmailWithModel(
     modelPrediction = predictWithModel(subject, safeBody, senderFromHeader, safeHeaders, activeModel, vocabCacheOverride);
     spamScore = modelPrediction.spamScore;
     phishingLikelihood = modelPrediction.phishingLikelihood;
+  } else {
+    modelPrediction = scoreTextIntentBaseline(subject, safeBody, senderFromHeader, safeHeaders);
   }
 
   // Sender reputation mapping based on spamScore

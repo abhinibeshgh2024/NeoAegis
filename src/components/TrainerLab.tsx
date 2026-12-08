@@ -27,6 +27,8 @@ import {
 import {
   CSV_SCHEMA_EXAMPLE_CONTENT,
   CollectiveBackendStats,
+  cleanOcrText,
+  extractTextWithLocalOcr,
   parseDatasetFileContentAsync,
   prepareModelVocabCache,
   trainLocalClassifier,
@@ -676,14 +678,22 @@ export default function TrainerLab({
           reader.readAsDataURL(file);
         });
 
-        const parsed = await extractImageTelemetryFromSource(dataUrl, uploadImageOcr, file.size);
+        let resolvedOcr = uploadImageOcr.trim();
+        if (!resolvedOcr) {
+          const ocrRes = await extractTextWithLocalOcr(dataUrl);
+          resolvedOcr = ocrRes.cleanedText || ocrRes.rawText;
+        } else {
+          resolvedOcr = cleanOcrText(resolvedOcr).cleanedText;
+        }
+
+        const parsed = await extractImageTelemetryFromSource(dataUrl, resolvedOcr, file.size);
         added.push({
           id: `img-train-${Date.now()}-${idx}`,
           fileName: file.name,
           dataUrl,
           width: parsed.width,
           height: parsed.height,
-          ocrText: uploadImageOcr.trim(),
+          ocrText: resolvedOcr,
           label: uploadImageLabel,
           source: 'upload',
           extractedFeatures: parsed.extractedFeatures,
@@ -1190,12 +1200,13 @@ export default function TrainerLab({
   // Probe active image model
   const handleRunImageProbe = async () => {
     if (!imageProbeSample) return;
+    const cleanedOcr = cleanOcrText(imageProbeOcr).cleanedText || imageProbeOcr;
     const refreshed = await extractImageTelemetryFromSource(
       imageProbeSample.dataUrl,
-      imageProbeOcr,
+      cleanedOcr,
       imageProbeSample.telemetry.fileSizeKb * 1024
     );
-    const res = predictImageWithModel(refreshed.extractedFeatures, imageProbeOcr, activeImageUnit);
+    const res = predictImageWithModel(refreshed.extractedFeatures, cleanedOcr, activeImageUnit, undefined, activeModel);
     setImageProbeResult(res);
   };
 
@@ -1206,21 +1217,35 @@ export default function TrainerLab({
     reader.onload = async () => {
       try {
         const dataUrl = String(reader.result || '');
-        const parsed = await extractImageTelemetryFromSource(dataUrl, imageProbeOcr, file.size);
+        const ocrRes = imageProbeOcr.trim()
+          ? { cleanedText: cleanOcrText(imageProbeOcr).cleanedText, ocrConfidence: undefined }
+          : await extractTextWithLocalOcr(dataUrl);
+        const usedOcr = ocrRes.cleanedText || imageProbeOcr;
+        if (!imageProbeOcr.trim() && usedOcr) {
+          setImageProbeOcr(usedOcr);
+        }
+        const parsed = await extractImageTelemetryFromSource(dataUrl, usedOcr, file.size);
+        const pred = predictImageWithModel(
+          parsed.extractedFeatures,
+          usedOcr,
+          activeImageUnit,
+          ocrRes.ocrConfidence,
+          activeModel
+        );
         const probeObj: ImageTrainingSample = {
           id: `probe-${Date.now()}`,
           fileName: file.name,
           dataUrl,
           width: parsed.width,
           height: parsed.height,
-          ocrText: imageProbeOcr,
-          label: 'phishing',
+          ocrText: usedOcr,
+          label: pred.predictedLabel,
           source: 'upload',
           extractedFeatures: parsed.extractedFeatures,
           telemetry: parsed.telemetry
         };
         setImageProbeSample(probeObj);
-        setImageProbeResult(predictImageWithModel(parsed.extractedFeatures, imageProbeOcr, activeImageUnit));
+        setImageProbeResult(pred);
       } catch (err: any) {
         setStatusMessage({ type: 'error', text: err?.message || 'Could not probe uploaded image.' });
       }
@@ -1360,7 +1385,7 @@ export default function TrainerLab({
               id="trainer-unit-tab-image"
             >
               <ImageIcon className="w-3.5 h-3.5" />
-              <span>Image Training Unit ({imageSamples.length})</span>
+              <span>Image + OCR Unit ({imageSamples.length})</span>
             </button>
           </div>
 
@@ -1513,7 +1538,7 @@ export default function TrainerLab({
               <input
                 type="range"
                 min={0.05}
-                max={1.0}
+                max={1.5}
                 step={0.05}
                 value={learningRate}
                 onChange={e => setLearningRate(Number(e.target.value))}
@@ -1530,7 +1555,7 @@ export default function TrainerLab({
               <input
                 type="range"
                 min={0.001}
-                max={0.1}
+                max={0.25}
                 step={0.003}
                 value={smoothingLambda}
                 onChange={e => setSmoothingLambda(Number(e.target.value))}
@@ -1546,8 +1571,8 @@ export default function TrainerLab({
               </div>
               <input
                 type="range"
-                min={10}
-                max={100}
+                min={5}
+                max={120}
                 step={5}
                 value={epochs}
                 onChange={e => setEpochs(Number(e.target.value))}
@@ -1860,8 +1885,8 @@ export default function TrainerLab({
 
                 {probeResult && (
                   <div className="bg-[#f8f9fa] border border-[#dadce0] rounded-xl p-3.5 space-y-2.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[#5f6368]">Predicted Class:</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#5f6368]">Predicted Category:</span>
                       <span
                         className={`font-semibold uppercase ${
                           probeResult.predictedLabel === 'phishing'
@@ -1871,7 +1896,7 @@ export default function TrainerLab({
                             : 'text-[#137333]'
                         }`}
                       >
-                        {probeResult.predictedLabel}
+                        {probeResult.predictedLabel} ({probeResult.confidence ?? Math.round((probeResult.probabilities[probeResult.predictedLabel] || 0) * 100)}% Confidence)
                       </span>
                     </div>
 
@@ -1889,6 +1914,17 @@ export default function TrainerLab({
                         <strong className="text-[#d93025]">{(probeResult.probabilities.phishing * 100).toFixed(1)}%</strong>
                       </div>
                     </div>
+
+                    {probeResult.reasons && probeResult.reasons.length > 0 && (
+                      <div className="pt-2 border-t border-[#dadce0] space-y-1">
+                        <span className="text-[11px] font-medium text-[#202124] block">Reasons:</span>
+                        <ul className="list-disc list-inside space-y-0.5 text-[11px] text-[#5f6368]">
+                          {probeResult.reasons.map((r, i) => (
+                            <li key={i}>{r}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
 
                     {probeResult.topContributors.length > 0 && (
                       <div className="pt-2 border-t border-[#dadce0] space-y-1">
@@ -2323,13 +2359,24 @@ export default function TrainerLab({
                 </div>
               )}
 
+              {!imageProbeSample && (
+                <button
+                  type="button"
+                  onClick={() => imageProbeRef.current?.click()}
+                  className="w-full py-4 border-2 border-dashed border-[#dadce0] hover:border-[#1a73e8] bg-[#f8f9fa] rounded-xl text-xs text-[#5f6368] flex flex-col items-center justify-center gap-1 cursor-pointer transition"
+                >
+                  <Upload className="w-4 h-4 text-[#1a73e8]" />
+                  <span>Upload Image to Extract OCR &amp; Probe</span>
+                </button>
+              )}
+
               <div className="text-xs space-y-2">
-                <label className="block text-[11px] font-medium text-[#5f6368]">Optional OCR / Visual Caption Text</label>
+                <label className="block text-[11px] font-medium text-[#5f6368]">Extracted / Visible Image Text (OCR)</label>
                 <textarea
                   rows={2}
                   value={imageProbeOcr}
                   onChange={e => setImageProbeOcr(e.target.value)}
-                  placeholder="Optional text visible inside image..."
+                  placeholder="Auto-extracted via OCR on upload, or enter visible image text..."
                   className="w-full bg-[#f8f9fa] border border-[#dadce0] px-3 py-2 rounded-xl text-xs focus:outline-none focus:border-[#1a73e8]"
                 />
                 <button
@@ -2338,41 +2385,67 @@ export default function TrainerLab({
                   disabled={!imageProbeSample}
                   className="w-full py-2.5 bg-[#1a73e8] hover:bg-[#1557b0] disabled:opacity-50 text-white text-xs font-medium rounded-full transition cursor-pointer"
                 >
-                  {activeImageUnit ? 'Score with Trained Image Unit' : 'Score with Pixel Heuristics'}
+                  {activeImageUnit ? 'Score with Trained Image + OCR Unit' : 'Score with Unified OCR + Pixel Rules'}
                 </button>
               </div>
 
               {imageProbeResult && (
                 <div className="bg-[#f8f9fa] border border-[#dadce0] rounded-xl p-3.5 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#5f6368]">Predicted Class:</span>
-                    <span
-                      className={`font-semibold uppercase ${
-                        imageProbeResult.predictedLabel === 'phishing'
-                          ? 'text-[#d93025]'
-                          : imageProbeResult.predictedLabel === 'spam'
-                          ? 'text-[#e37400]'
-                          : 'text-[#137333]'
-                      }`}
-                    >
-                      {imageProbeResult.predictedLabel} ({imageProbeResult.spamScore}% Risk)
-                    </span>
-                  </div>
+                  {imageProbeResult.isUnclear ? (
+                    <div className="p-2.5 bg-[#fef7e0] border border-[#fde293] rounded-lg text-[#b06000] space-y-1">
+                      <div className="font-semibold">Text Unclear — Unable to Classify</div>
+                      <p className="text-[11px]">{imageProbeResult.unclearReason}</p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#5f6368]">Predicted Category:</span>
+                        <span
+                          className={`font-semibold uppercase ${
+                            imageProbeResult.predictedLabel === 'phishing'
+                              ? 'text-[#d93025]'
+                              : imageProbeResult.predictedLabel === 'spam'
+                              ? 'text-[#e37400]'
+                              : 'text-[#137333]'
+                          }`}
+                        >
+                          {imageProbeResult.predictedLabel} ({imageProbeResult.confidence ?? Math.round((imageProbeResult.probabilities[imageProbeResult.predictedLabel] || 0) * 100)}% Confidence)
+                        </span>
+                      </div>
 
-                  <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
-                    <div className="bg-white border border-[#dadce0] p-2 rounded-lg text-center">
-                      <span className="text-[#5f6368] block">Legit</span>
-                      <strong className="text-[#137333]">{(imageProbeResult.probabilities.legitimate * 100).toFixed(1)}%</strong>
-                    </div>
-                    <div className="bg-white border border-[#dadce0] p-2 rounded-lg text-center">
-                      <span className="text-[#5f6368] block">Spam</span>
-                      <strong className="text-[#e37400]">{(imageProbeResult.probabilities.spam * 100).toFixed(1)}%</strong>
-                    </div>
-                    <div className="bg-white border border-[#dadce0] p-2 rounded-lg text-center">
-                      <span className="text-[#5f6368] block">Phishing</span>
-                      <strong className="text-[#d93025]">{(imageProbeResult.probabilities.phishing * 100).toFixed(1)}%</strong>
-                    </div>
-                  </div>
+                      <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                        <div className="bg-white border border-[#dadce0] p-2 rounded-lg text-center">
+                          <span className="text-[#5f6368] block">Legit</span>
+                          <strong className="text-[#137333]">{(imageProbeResult.probabilities.legitimate * 100).toFixed(1)}%</strong>
+                        </div>
+                        <div className="bg-white border border-[#dadce0] p-2 rounded-lg text-center">
+                          <span className="text-[#5f6368] block">Spam</span>
+                          <strong className="text-[#e37400]">{(imageProbeResult.probabilities.spam * 100).toFixed(1)}%</strong>
+                        </div>
+                        <div className="bg-white border border-[#dadce0] p-2 rounded-lg text-center">
+                          <span className="text-[#5f6368] block">Phishing</span>
+                          <strong className="text-[#d93025]">{(imageProbeResult.probabilities.phishing * 100).toFixed(1)}%</strong>
+                        </div>
+                      </div>
+
+                      {imageProbeResult.reasons && imageProbeResult.reasons.length > 0 && (
+                        <div className="pt-2 border-t border-[#dadce0] space-y-1">
+                          <span className="text-[11px] font-medium text-[#202124] block">Reasons:</span>
+                          <ul className="list-disc list-inside space-y-0.5 text-[11px] text-[#5f6368]">
+                            {imageProbeResult.reasons.map((r, i) => (
+                              <li key={i}>{r}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {imageProbeResult.ocrCorrections && imageProbeResult.ocrCorrections.length > 0 && (
+                        <div className="text-[11px] text-[#1a73e8]">
+                          Cleaned OCR typos: {imageProbeResult.ocrCorrections.join(', ')}
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
             </div>

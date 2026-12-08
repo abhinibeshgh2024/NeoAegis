@@ -39,19 +39,33 @@ const STOPWORDS = new Set([
 const URGENCY_TERMS = [
   'urgent', 'immediately', 'act now', 'action required', 'expires', 'last warning', '24 hours',
   'suspended', 'terminated', 'locked', 'unauthorized', 'critical alert', 'deadline', 'final notice',
-  'asap', 'within 2 hours', 'blocked'
+  'asap', 'within 2 hours', 'blocked', 'security breach'
 ];
 
-const FINANCIAL_TERMS = [
-  'wire', 'transfer', 'invoice', 'payment', 'overdue', 'statement', 'remittance', 'paypal',
-  'bitcoin', 'crypto', 'unclaimed', 'bank', 'routing', 'beneficiary', 'gift card', 'prize',
-  'winner', 'congratulations', 'lottery', 'jackpot', 'voucher', 'sweepstakes', 'refund', 'payout'
+const SPAM_PROMO_TERMS = [
+  'discount', 'coupon', 'promo code', '% off', 'flash sale', 'clearance', 'giveaway', 'free gift',
+  'limited offer', 'special offer', 'shop now', 'buy now', 'subscribe', 'unsubscribe', 'bonus',
+  'sweepstakes', 'jackpot', 'voucher', 'prize', 'winner', 'congratulations', 'lottery', 'exclusive deal',
+  'claim free', 'deals', 'cashback'
+];
+
+const PHISHING_THEFT_TERMS = [
+  'wire transfer', 'routing number', 'beneficiary', 'password', 'login', 'sign in', 'verify',
+  'verify identity', 'verify your account', 'confirm identity', 'credentials', 'authenticate',
+  'otp', 'one-time', 'passcode', 'pin', 'ssn', 'social security', 'credit card', 'cvv',
+  'reset account', 'update billing', 'update payment', 'unclaimed funds', 'tax refund'
+];
+
+const LEGITIMATE_CONTEXT_TERMS = [
+  'order confirmation', 'payment receipt', 'thank you for your purchase', 'paid in full',
+  'tracking number', 'shipping confirmation', 'meeting agenda', 'calendar invite',
+  'sprint retrospective', 'quarterly report', 'no action required', 'monthly summary',
+  'appointment reminder', 'invoice attached for your records'
 ];
 
 const AUTHORITY_CRED_TERMS = [
   'irs', 'fbi', 'department of justice', 'ceo', 'chief', 'executive', 'administrator', 'sysadmin',
-  'it support', 'security team', 'hr department', 'password', 'login', 'verify', 'credentials',
-  'authenticate', 'ssn', 'social security', 'otp', 'pin', 'reset account', 'confirm identity'
+  'it support', 'security team', 'hr department', 'helpdesk', 'billing department'
 ];
 
 const SUSPICIOUS_TLDS = ['.xyz', '.top', '.click', '.tk', '.loan', '.work', '.biz', '.gq', '.cf', '.ml'];
@@ -63,6 +77,20 @@ export interface TrainingHyperparams {
   learningRate: number;
   smoothingLambda: number;
   epochs: number;
+}
+
+export function clampTrainingHyperparams(raw?: Partial<TrainingHyperparams>): TrainingHyperparams {
+  const split = Number(raw?.trainSplitRatio);
+  const lr = Number(raw?.learningRate);
+  const lambda = Number(raw?.smoothingLambda);
+  const epochs = Number(raw?.epochs);
+
+  return {
+    trainSplitRatio: Number.isFinite(split) ? Math.min(0.9, Math.max(0.5, split)) : 0.8,
+    learningRate: Number.isFinite(lr) ? Math.min(2.0, Math.max(0.01, lr)) : 0.25,
+    smoothingLambda: Number.isFinite(lambda) ? Math.min(0.25, Math.max(0.0001, lambda)) : 0.01,
+    epochs: Number.isFinite(epochs) ? Math.min(120, Math.max(5, Math.round(epochs))) : 40
+  };
 }
 
 function shannonEntropyNorm(str: string): number {
@@ -97,19 +125,23 @@ export function extractEngineeredFeatures(
   for (const term of URGENCY_TERMS) {
     if (combined.includes(term)) urgHits++;
   }
-  const urgencyScore = Math.min(1, urgHits / 3);
+  const urgencyScore = Math.min(1, urgHits / 2.5);
 
-  let finHits = 0;
-  for (const term of FINANCIAL_TERMS) {
-    if (combined.includes(term)) finHits++;
+  let promoHits = 0;
+  for (const term of SPAM_PROMO_TERMS) {
+    if (combined.includes(term)) promoHits++;
   }
-  const financialScore = Math.min(1, finHits / 3);
+  const financialScore = Math.min(1, promoHits / 2.5);
 
+  let phishHits = 0;
+  for (const term of PHISHING_THEFT_TERMS) {
+    if (combined.includes(term)) phishHits++;
+  }
   let authHits = 0;
   for (const term of AUTHORITY_CRED_TERMS) {
     if (combined.includes(term)) authHits++;
   }
-  const authorityScore = Math.min(1, authHits / 2.5);
+  const authorityScore = Math.min(1, (phishHits * 1.15 + authHits) / 2.5);
 
   const domainMatch = senderLow.match(/@([a-z0-9.-]+\.[a-z]{2,})/);
   const senderDomain = domainMatch ? domainMatch[1] : '';
@@ -440,10 +472,11 @@ export async function trainClassifierCore(
     cnt > 0 ? nTrainTotal / (activeClassCount * cnt) : 0
   );
 
+  const clamped = clampTrainingHyperparams(params);
   const history: EpochTelemetry[] = [];
-  const totalEpochs = Math.max(5, Math.min(120, Math.round(params.epochs)));
-  const lr = Math.max(0.01, Math.min(2.0, params.learningRate));
-  const l2 = Math.max(0.0001, Math.min(0.25, params.smoothingLambda));
+  const totalEpochs = clamped.epochs;
+  const lr = clamped.learningRate;
+  const l2 = clamped.smoothingLambda;
 
   for (let epoch = 1; epoch <= totalEpochs; epoch++) {
     const gradW: [number[], number[], number[]] = [
@@ -723,6 +756,138 @@ export function prepareModelVocabCache(model: TrainedModelArtifact | null | unde
   return vocabMap;
 }
 
+export function explainCategoryPrediction(
+  subject: string,
+  body: string,
+  sender: string,
+  rawHeaders: string,
+  predictedLabel: EmailLabel
+): string[] {
+  const combined = `${subject} ${body}`.toLowerCase();
+  const senderLow = (sender || '').toLowerCase();
+  const feats = extractEngineeredFeatures(subject, body, sender, rawHeaders);
+  const reasons: string[] = [];
+
+  const matchedUrgency = URGENCY_TERMS.filter(t => combined.includes(t)).slice(0, 2);
+  const matchedPromo = SPAM_PROMO_TERMS.filter(t => combined.includes(t)).slice(0, 2);
+  const matchedPhish = PHISHING_THEFT_TERMS.filter(t => combined.includes(t)).slice(0, 2);
+  const matchedLegit = LEGITIMATE_CONTEXT_TERMS.filter(t => combined.includes(t)).slice(0, 2);
+
+  if (predictedLabel === 'phishing') {
+    if (matchedPhish.length > 0) {
+      reasons.push(`Requests sensitive credentials, OTP, or financial details (${matchedPhish.join(', ')}).`);
+    }
+    if (matchedUrgency.length > 0 || feats[0] >= 0.35) {
+      reasons.push(`Uses pressure or fake urgency tactics (${matchedUrgency.join(', ') || 'account lock/warning'}).`);
+    }
+    if (feats[3] >= 0.35) {
+      reasons.push(`Shows sender domain spoofing or brand impersonation (${senderLow || 'suspicious domain'}).`);
+    }
+    if (feats[4] >= 0.3) {
+      reasons.push('Contains deceptive, shortened, or mismatched external verification links.');
+    }
+    if (feats[5] >= 0.3) {
+      reasons.push('Exhibits failed header authentication (SPF/DKIM) or risky payload formatting.');
+    }
+    if (reasons.length === 0) {
+      reasons.push('Overall wording and intent closely match learned phishing and credential-theft patterns.');
+    }
+  } else if (predictedLabel === 'spam') {
+    if (matchedPromo.length > 0 || feats[1] >= 0.35) {
+      reasons.push(`Contains unsolicited promotional, coupon, or giveaway wording (${matchedPromo.join(', ') || 'marketing offer'}).`);
+    }
+    if (feats[6] >= 0.35) {
+      reasons.push('Uses heavy promotional formatting such as excessive capitals, punctuation, or sales symbols.');
+    }
+    if (feats[4] >= 0.25) {
+      reasons.push('Includes promotional redirect or tracking links without requesting passwords or OTPs.');
+    }
+    if (reasons.length === 0) {
+      reasons.push('Reads like unsolicited bulk marketing or promotional outreach with no credential theft.');
+    }
+  } else {
+    if (matchedLegit.length > 0) {
+      reasons.push(`Matches genuine receipt, confirmation, or everyday notice wording (${matchedLegit.join(', ')}).`);
+    }
+    if (feats[0] < 0.2 && feats[2] < 0.25 && feats[3] < 0.25) {
+      reasons.push('No credential harvesting, OTP requests, fake urgency, or domain impersonation detected.');
+    }
+    if (feats[1] < 0.25) {
+      reasons.push('No unsolicited promotional offers, coupons, or bulk spam language detected.');
+    }
+  }
+
+  return reasons.slice(0, 3);
+}
+
+export function scoreTextIntentBaseline(
+  subject: string,
+  body: string,
+  sender: string = '',
+  rawHeaders: string = ''
+): LocalPredictionResult {
+  const combined = `${subject} ${body}`.toLowerCase();
+  const feats = extractEngineeredFeatures(subject, body, sender, rawHeaders);
+  const [urgencyR, promoR, phishCredR, spoofR, linkR, headerR, styleR] = feats;
+
+  const hasLegitContext = LEGITIMATE_CONTEXT_TERMS.some(t => combined.includes(t));
+  const hasExplicitCredTheft = PHISHING_THEFT_TERMS.some(t => combined.includes(t));
+
+  const phishLogit =
+    phishCredR * 2.4 +
+    spoofR * 2.0 +
+    urgencyR * 1.45 +
+    linkR * 1.15 +
+    headerR * 1.1 +
+    (hasExplicitCredTheft && urgencyR > 0 ? 0.65 : 0) -
+    (hasLegitContext && !hasExplicitCredTheft && spoofR < 0.2 ? 1.1 : 0);
+
+  const spamLogit =
+    promoR * 2.55 +
+    styleR * 0.95 +
+    linkR * 0.45 -
+    phishCredR * 0.85 -
+    spoofR * 0.5 -
+    (hasLegitContext && promoR < 0.2 ? 0.6 : 0);
+
+  const legitLogit =
+    1.15 +
+    (hasLegitContext ? 1.1 : 0) +
+    (1 - phishCredR) * 0.65 +
+    (1 - promoR) * 0.6 +
+    (1 - spoofR) * 0.45 -
+    urgencyR * 0.85;
+
+  const probs = softmax([legitLogit, spamLogit, phishLogit]);
+  const predIdx = probs[0] >= probs[1] && probs[0] >= probs[2] ? 0 : probs[1] >= probs[2] ? 1 : 2;
+  const predictedLabel = ML_CLASSES[predIdx];
+  const confidence = Math.round(probs[predIdx] * 100);
+  const threatProb = probs[1] + probs[2];
+
+  const contributors = ENGINEERED_FEATURE_NAMES.map((name, idx) => ({
+    feature: name,
+    contribution: Number(feats[idx].toFixed(3))
+  }))
+    .filter(c => c.contribution > 0.01)
+    .sort((a, b) => b.contribution - a.contribution)
+    .slice(0, 5);
+
+  return {
+    predictedLabel,
+    probabilities: {
+      legitimate: Number(probs[0].toFixed(4)),
+      spam: Number(probs[1].toFixed(4)),
+      phishing: Number(probs[2].toFixed(4))
+    },
+    spamScore: Math.min(99, Math.max(2, Math.round(threatProb * 100))),
+    phishingLikelihood: Math.min(99, Math.max(1, Math.round((probs[2] * 1.1 + (predictedLabel === 'phishing' ? 0.08 : 0)) * 100))),
+    isCustomModel: false,
+    confidence,
+    reasons: explainCategoryPrediction(subject, body, sender, rawHeaders, predictedLabel),
+    topContributors: contributors
+  };
+}
+
 export function predictWithModel(
   subject: string,
   body: string,
@@ -744,6 +909,7 @@ export function predictWithModel(
   const probs = computeLogitsAndProbs(vec, model.weights, model.bias, engCount);
   const predIdx = probs[0] >= probs[1] && probs[0] >= probs[2] ? 0 : probs[1] >= probs[2] ? 1 : 2;
   const predictedLabel = ML_CLASSES[predIdx];
+  const confidence = Math.round(probs[predIdx] * 100);
 
   const contributions: { feature: string; contribution: number }[] = [];
   for (let j = 0; j < engCount; j++) {
@@ -784,6 +950,8 @@ export function predictWithModel(
     spamScore,
     phishingLikelihood,
     isCustomModel: true,
+    confidence,
+    reasons: explainCategoryPrediction(subject, body, sender, rawHeaders, predictedLabel),
     topContributors: contributions.slice(0, 6)
   };
 }

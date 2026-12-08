@@ -13,6 +13,7 @@ import { getApps, getApp, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import {
   classifyGranularEmailTier,
+  clampTrainingHyperparams,
   sanitizeCollectiveModelArtifact,
   trainClassifierCore,
   TrainingHyperparams
@@ -353,17 +354,7 @@ function buildAggregateStats(
 }
 
 function clampHyperparams(raw: any): TrainingHyperparams {
-  const split = Number(raw?.trainSplitRatio);
-  const lr = Number(raw?.learningRate);
-  const lambda = Number(raw?.smoothingLambda);
-  const epochs = Number(raw?.epochs);
-
-  return {
-    trainSplitRatio: Number.isFinite(split) ? Math.min(0.9, Math.max(0.5, split)) : 0.8,
-    learningRate: Number.isFinite(lr) ? Math.min(1.5, Math.max(0.05, lr)) : 0.25,
-    smoothingLambda: Number.isFinite(lambda) ? Math.min(0.2, Math.max(0.001, lambda)) : 0.01,
-    epochs: Number.isFinite(epochs) ? Math.min(100, Math.max(10, Math.round(epochs))) : 40
-  };
+  return clampTrainingHyperparams(raw);
 }
 
 async function resolveCallerUid(req: Request): Promise<string | null> {

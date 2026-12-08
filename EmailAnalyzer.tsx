@@ -331,16 +331,31 @@ export default function EmailAnalyzer({ onAnalyzeFinished, selectedEmail, active
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-slate-500 font-medium">
                   Inference Engine:{' '}
-                  <strong className={modelPrediction ? 'text-emerald-700' : 'text-indigo-700'}>
-                    {modelPrediction ? 'Custom Trained Local Model' : 'Baseline Heuristic Weights'}
+                  <strong className={modelPrediction?.isCustomModel ? 'text-emerald-700' : 'text-indigo-700'}>
+                    {modelPrediction?.isCustomModel ? 'Trained Software Model' : 'Unified Baseline Rules'}
                   </strong>
                 </span>
                 {modelPrediction && (
-                  <span className="font-mono text-[11px] uppercase font-semibold text-slate-800">
-                    Class: {modelPrediction.predictedLabel} ({Math.round((modelPrediction.probabilities[modelPrediction.predictedLabel] || 0) * 100)}%)
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full font-mono text-[11px] uppercase font-semibold ${
+                      modelPrediction.predictedLabel === 'phishing'
+                        ? 'bg-red-50 text-red-700 border border-red-200'
+                        : modelPrediction.predictedLabel === 'spam'
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    }`}
+                  >
+                    {modelPrediction.predictedLabel} ({modelPrediction.confidence ?? Math.round((modelPrediction.probabilities[modelPrediction.predictedLabel] || 0) * 100)}% Confidence)
                   </span>
                 )}
               </div>
+              {modelPrediction?.reasons && modelPrediction.reasons.length > 0 && (
+                <ul className="pt-1.5 border-t border-slate-100 list-disc list-inside space-y-0.5 text-[11px] text-slate-600">
+                  {modelPrediction.reasons.map((r, i) => (
+                    <li key={i}>{r}</li>
+                  ))}
+                </ul>
+              )}
               {modelPrediction && modelPrediction.topContributors.length > 0 && (
                 <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono text-slate-600">
                   {modelPrediction.topContributors.slice(0, 4).map(c => (

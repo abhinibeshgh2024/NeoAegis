@@ -14,6 +14,8 @@ import {
 import {
   ENGINEERED_FEATURE_NAMES,
   GRANULAR_TIER_META,
+  clampTrainingHyperparams,
+  explainCategoryPrediction,
   extractEngineeredFeatures,
   tokenizeEmail,
   normalizeEmailLabel,
@@ -22,16 +24,20 @@ import {
   parseDatasetFileContentAsync,
   prepareModelVocabCache,
   predictWithModel,
+  scoreTextIntentBaseline,
   trainClassifierCore,
   sanitizeCollectiveModelArtifact,
   TrainingHyperparams
 } from './mlCore';
 import { sanitizeCollectiveImageModelArtifact } from './imageVisionEngine';
+import { cleanOcrText, assessOcrReadability, extractTextWithLocalOcr } from './ocrEngine';
 import { idbGet, idbSet, idbDelete } from './indexedDbStore';
 
 export {
   ENGINEERED_FEATURE_NAMES,
   GRANULAR_TIER_META,
+  clampTrainingHyperparams,
+  explainCategoryPrediction,
   extractEngineeredFeatures,
   tokenizeEmail,
   normalizeEmailLabel,
@@ -40,8 +46,12 @@ export {
   parseDatasetFileContentAsync,
   prepareModelVocabCache,
   predictWithModel,
+  scoreTextIntentBaseline,
   sanitizeCollectiveModelArtifact,
-  sanitizeCollectiveImageModelArtifact
+  sanitizeCollectiveImageModelArtifact,
+  cleanOcrText,
+  assessOcrReadability,
+  extractTextWithLocalOcr
 };
 export type { TrainingHyperparams };
 

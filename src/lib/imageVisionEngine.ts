@@ -11,8 +11,19 @@ import {
   ImagePredictionResult,
   ImageTrainingSample,
   ImageVisionTelemetry,
-  TrainedImageModelArtifact
+  TrainedImageModelArtifact,
+  TrainedModelArtifact
 } from '../../types';
+import {
+  ENGINEERED_FEATURE_NAMES,
+  clampTrainingHyperparams,
+  explainCategoryPrediction,
+  extractEngineeredFeatures,
+  predictWithModel,
+  scoreTextIntentBaseline,
+  tokenizeEmail
+} from './mlCore';
+import { assessOcrReadability, cleanOcrText } from './ocrEngine';
 
 const CLASSES: EmailLabel[] = ['legitimate', 'spam', 'phishing'];
 
@@ -27,36 +38,35 @@ export const IMAGE_VISION_FEATURE_NAMES: string[] = [
   'OCR Lure Keyword Risk'
 ];
 
+export const UNIFIED_IMAGE_OCR_FEATURE_NAMES: string[] = [
+  ...IMAGE_VISION_FEATURE_NAMES,
+  ...ENGINEERED_FEATURE_NAMES
+];
+
 const OCR_THREAT_KEYWORDS = [
   'urgent', 'wire', 'transfer', 'invoice', 'overdue', 'routing', 'verify',
-  'password', 'login', 'suspended', 'locked', 'gift card', 'amazon', 'prize',
+  'password', 'passcode', 'otp', 'login', 'suspended', 'locked', 'gift card', 'amazon', 'prize',
   'winner', 'congratulations', 'claim', 'jackpot', 'lottery', 'qr', 'scan',
-  'bitcoin', 'crypto', 'irs', 'refund', 'ssn', 'billing', 'immediately', 'free'
+  'discount', 'coupon', 'offer', 'free', 'ssn', 'billing', 'immediately'
 ];
 
 export function computeOcrKeywordRisk(ocrText: string): { riskNorm: number; suspiciousCount: number } {
-  const low = (ocrText || '').toLowerCase();
+  const { cleanedText } = cleanOcrText(ocrText);
+  const low = cleanedText.toLowerCase();
   if (!low.trim()) return { riskNorm: 0, suspiciousCount: 0 };
   let hits = 0;
   for (const kw of OCR_THREAT_KEYWORDS) {
     if (low.includes(kw)) hits++;
   }
   return {
-    riskNorm: Math.min(1, Number((hits / 4).toFixed(4))),
+    riskNorm: Math.min(1, Number((hits / 3.5).toFixed(4))),
     suspiciousCount: hits
   };
 }
 
 export function tokenizeOcrText(ocrText: string): string[] {
-  const clean = (ocrText || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9$]+/g, ' ');
-  const parts = clean.split(/\s+/).filter(w => w.length >= 2 && w.length <= 28 && !/^\d+$/.test(w));
-  const tokens = [...parts];
-  for (let i = 0; i < parts.length - 1; i++) {
-    tokens.push(`bg:${parts[i]}_${parts[i + 1]}`);
-  }
-  return tokens;
+  const { cleanedText } = cleanOcrText(ocrText);
+  return tokenizeEmail('', cleanedText, '');
 }
 
 /**
@@ -267,44 +277,69 @@ export function extractImageTelemetryFromSource(
 
 export function scoreImageBaseline(
   extractedFeatures: number[],
-  ocrText: string = ''
+  ocrText: string = '',
+  ocrConfidence?: number
 ): ImagePredictionResult {
-  const [redR, yellowR, blueR, satR, edgeR, qrR, entR, ocrR] = extractedFeatures;
-  const { suspiciousCount } = computeOcrKeywordRisk(ocrText);
+  const { cleanedText, correctionsApplied } = cleanOcrText(ocrText);
+  const readability = assessOcrReadability(ocrText, cleanedText, ocrConfidence);
+
+  if (!readability.isReadable) {
+    const reason = readability.unclearReason || 'OCR text is empty or too messy to read clearly.';
+    return {
+      predictedLabel: 'legitimate',
+      probabilities: { legitimate: 0.34, spam: 0.33, phishing: 0.33 },
+      spamScore: 0,
+      phishingLikelihood: 0,
+      isCustomModel: false,
+      confidence: 0,
+      isUnclear: true,
+      clarityScore: readability.clarityScore,
+      unclearReason: reason,
+      cleanedOcrText: cleanedText,
+      ocrCorrections: correctionsApplied,
+      reasons: [reason],
+      topContributors: []
+    };
+  }
+
+  const textIntent = scoreTextIntentBaseline('', cleanedText, '', '');
+  const [redR, yellowR, blueR, satR, edgeR, qrR] = extractedFeatures;
 
   const phishingProbRaw =
-    redR * 0.24 +
-    qrR * 0.26 +
-    edgeR * 0.14 +
-    ocrR * 0.32 +
-    (suspiciousCount >= 2 ? 0.12 : 0) -
-    blueR * 0.16;
+    textIntent.probabilities.phishing * 0.72 +
+    redR * 0.08 +
+    qrR * 0.14 +
+    edgeR * 0.06;
 
   const spamProbRaw =
-    yellowR * 0.26 +
-    satR * 0.30 +
-    redR * 0.14 +
-    ocrR * 0.20 +
-    entR * 0.08 -
-    blueR * 0.14;
+    textIntent.probabilities.spam * 0.72 +
+    yellowR * 0.12 +
+    satR * 0.12 +
+    redR * 0.04;
 
   const legitProbRaw =
-    blueR * 0.38 +
-    (1 - satR) * 0.26 +
-    (1 - ocrR) * 0.22 +
-    (1 - qrR) * 0.14;
+    textIntent.probabilities.legitimate * 0.78 +
+    blueR * 0.12 +
+    (1 - satR) * 0.06 +
+    (1 - qrR) * 0.04;
 
-  const logits: [number, number, number] = [
+  const probs = softmax3([
     legitProbRaw * 3.2,
     spamProbRaw * 3.2,
     phishingProbRaw * 3.2
-  ];
-  const probs = softmax3(logits);
+  ]);
   const predIdx = probs[0] >= probs[1] && probs[0] >= probs[2] ? 0 : probs[1] >= probs[2] ? 1 : 2;
+  const predictedLabel = CLASSES[predIdx];
+  const confidence = Math.round(probs[predIdx] * 100);
 
   const threatProb = probs[1] + probs[2];
   const spamScore = Math.min(99, Math.max(2, Math.round(threatProb * 100)));
-  const phishingLikelihood = Math.min(99, Math.max(1, Math.round(probs[2] * 115)));
+  const phishingLikelihood = Math.min(99, Math.max(1, Math.round(probs[2] * 112)));
+
+  const reasons = [...(textIntent.reasons || [])];
+  if (qrR >= 0.48 && predictedLabel === 'phishing') {
+    reasons.push('Image also contains a QR/matrix finder pattern used in QR phishing lures.');
+  }
 
   const contributors = extractedFeatures.map((val, i) => ({
     feature: IMAGE_VISION_FEATURE_NAMES[i],
@@ -313,7 +348,7 @@ export function scoreImageBaseline(
   contributors.sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution));
 
   return {
-    predictedLabel: CLASSES[predIdx],
+    predictedLabel,
     probabilities: {
       legitimate: Number(probs[0].toFixed(4)),
       spam: Number(probs[1].toFixed(4)),
@@ -322,17 +357,37 @@ export function scoreImageBaseline(
     spamScore,
     phishingLikelihood,
     isCustomModel: false,
+    confidence,
+    isUnclear: false,
+    clarityScore: readability.clarityScore,
+    cleanedOcrText: cleanedText,
+    ocrCorrections: correctionsApplied,
+    reasons: reasons.slice(0, 3),
     topContributors: contributors.slice(0, 5)
   };
+}
+
+function buildUnifiedNumericFeatures(
+  extractedFeatures: number[],
+  cleanedOcrText: string,
+  expectedNumericLen: number
+): number[] {
+  const base8 = new Array(8).fill(0).map((_, i) => Number(extractedFeatures[i] || 0));
+  if (expectedNumericLen <= 8) return base8;
+  const eng7 = extractEngineeredFeatures('', cleanedOcrText, '', '');
+  return [...base8, ...eng7];
 }
 
 function vectorizeImageSample(
   extractedFeatures: number[],
   ocrText: string,
   vocabMap: Map<string, number>,
-  ocrIdf: number[]
+  ocrIdf: number[],
+  numericLen: number = UNIFIED_IMAGE_OCR_FEATURE_NAMES.length
 ): { visual: number[]; tfidf: { idx: number; val: number }[] } {
-  const tokens = tokenizeOcrText(ocrText);
+  const { cleanedText } = cleanOcrText(ocrText);
+  const visual = buildUnifiedNumericFeatures(extractedFeatures, cleanedText, numericLen);
+  const tokens = tokenizeEmail('', cleanedText, '');
   const counts = new Map<number, number>();
   for (const t of tokens) {
     const idx = vocabMap.get(t);
@@ -342,8 +397,10 @@ function vectorizeImageSample(
   }
   const tfidf: { idx: number; val: number }[] = [];
   let normSq = 0;
+  const totalToks = Math.max(1, tokens.length);
   counts.forEach((cnt, idx) => {
-    const val = (1 + Math.log(cnt)) * (ocrIdf[idx] || 1);
+    const tf = (1 + Math.log(cnt)) / Math.log(totalToks + Math.E);
+    const val = tf * (ocrIdf[idx] || 1);
     normSq += val * val;
     tfidf.push({ idx, val });
   });
@@ -353,7 +410,7 @@ function vectorizeImageSample(
       tfidf[i].val = tfidf[i].val / norm;
     }
   }
-  return { visual: extractedFeatures, tfidf };
+  return { visual, tfidf };
 }
 
 function softmax3(logits: [number, number, number]): [number, number, number] {
@@ -375,7 +432,7 @@ function computeImageLogits(
   for (let c = 0; c < 3; c++) {
     let z = bias[c];
     for (let j = 0; j < visLen; j++) {
-      z += weights[c][j] * (vec.visual[j] || 0);
+      z += (weights[c][j] || 0) * (vec.visual[j] || 0);
     }
     for (let k = 0; k < vec.tfidf.length; k++) {
       const it = vec.tfidf[k];
@@ -389,27 +446,90 @@ function computeImageLogits(
 export function predictImageWithModel(
   extractedFeatures: number[],
   ocrText: string,
-  imageModel?: TrainedImageModelArtifact | null
+  imageModel?: TrainedImageModelArtifact | null,
+  ocrConfidence?: number,
+  textModel?: TrainedModelArtifact | null
 ): ImagePredictionResult {
-  if (!imageModel) {
-    return scoreImageBaseline(extractedFeatures, ocrText);
+  const { cleanedText, correctionsApplied } = cleanOcrText(ocrText);
+  const readability = assessOcrReadability(ocrText, cleanedText, ocrConfidence);
+
+  if (!readability.isReadable) {
+    const reason = readability.unclearReason || 'OCR text is empty or too messy to read clearly.';
+    return {
+      predictedLabel: 'legitimate',
+      probabilities: { legitimate: 0.34, spam: 0.33, phishing: 0.33 },
+      spamScore: 0,
+      phishingLikelihood: 0,
+      isCustomModel: Boolean(imageModel),
+      confidence: 0,
+      isUnclear: true,
+      clarityScore: readability.clarityScore,
+      unclearReason: reason,
+      cleanedOcrText: cleanedText,
+      ocrCorrections: correctionsApplied,
+      reasons: [reason],
+      topContributors: []
+    };
   }
 
-  const visLen = IMAGE_VISION_FEATURE_NAMES.length;
+  if (!imageModel) {
+    if (textModel && (textModel.datasetSize > 0 || textModel.vocabulary.length > 0)) {
+      const textPred = predictWithModel('', cleanedText, '', '', textModel);
+      return {
+        predictedLabel: textPred.predictedLabel,
+        probabilities: textPred.probabilities,
+        spamScore: textPred.spamScore,
+        phishingLikelihood: textPred.phishingLikelihood,
+        isCustomModel: true,
+        confidence: textPred.confidence,
+        isUnclear: false,
+        clarityScore: readability.clarityScore,
+        cleanedOcrText: cleanedText,
+        ocrCorrections: correctionsApplied,
+        reasons: textPred.reasons,
+        topContributors: textPred.topContributors
+      };
+    }
+    return scoreImageBaseline(extractedFeatures, ocrText, ocrConfidence);
+  }
+
+  const featureNames =
+    Array.isArray(imageModel.featureNames) && imageModel.featureNames.length >= 8
+      ? imageModel.featureNames
+      : IMAGE_VISION_FEATURE_NAMES;
+  const visLen = featureNames.length;
   const vocabMap = new Map<string, number>();
   imageModel.ocrVocabulary.forEach((tok, idx) => vocabMap.set(tok, idx));
 
-  const vec = vectorizeImageSample(extractedFeatures, ocrText, vocabMap, imageModel.ocrIdf);
-  const probs = computeImageLogits(vec, imageModel.weights, imageModel.bias, visLen);
+  const vec = vectorizeImageSample(extractedFeatures, cleanedText, vocabMap, imageModel.ocrIdf, visLen);
+  const imgProbs = computeImageLogits(vec, imageModel.weights, imageModel.bias, visLen);
+
+  // Combine with unified Text classification rules/model on cleaned OCR text for consistency across both trainers
+  const textEval =
+    textModel && (textModel.datasetSize > 0 || textModel.vocabulary.length > 0)
+      ? predictWithModel('', cleanedText, '', '', textModel)
+      : scoreTextIntentBaseline('', cleanedText, '', '');
+
+  const probs: [number, number, number] = [
+    Number((imgProbs[0] * 0.55 + textEval.probabilities.legitimate * 0.45).toFixed(4)),
+    Number((imgProbs[1] * 0.55 + textEval.probabilities.spam * 0.45).toFixed(4)),
+    Number((imgProbs[2] * 0.55 + textEval.probabilities.phishing * 0.45).toFixed(4))
+  ];
+  const probSum = probs[0] + probs[1] + probs[2] || 1;
+  probs[0] /= probSum;
+  probs[1] /= probSum;
+  probs[2] /= probSum;
+
   const predIdx = probs[0] >= probs[1] && probs[0] >= probs[2] ? 0 : probs[1] >= probs[2] ? 1 : 2;
   const predictedLabel = CLASSES[predIdx];
+  const confidence = Math.round(probs[predIdx] * 100);
 
   const contribs: { feature: string; contribution: number }[] = [];
   for (let j = 0; j < visLen; j++) {
     const val = (vec.visual[j] || 0) * (imageModel.weights[predIdx][j] || 0);
     if (Math.abs(val) > 0.01) {
       contribs.push({
-        feature: IMAGE_VISION_FEATURE_NAMES[j],
+        feature: featureNames[j] || `Feature ${j + 1}`,
         contribution: Number(val.toFixed(3))
       });
     }
@@ -433,6 +553,11 @@ export function predictImageWithModel(
     Math.max(1, Math.round((probs[2] * 1.1 + (predictedLabel === 'phishing' ? 0.1 : 0)) * 100))
   );
 
+  const reasons = explainCategoryPrediction('', cleanedText, '', '', predictedLabel);
+  if ((extractedFeatures[5] || 0) >= 0.48 && predictedLabel === 'phishing') {
+    reasons.push('Image contains a QR/binary finder pattern often used in phishing lures.');
+  }
+
   return {
     predictedLabel,
     probabilities: {
@@ -443,6 +568,12 @@ export function predictImageWithModel(
     spamScore,
     phishingLikelihood,
     isCustomModel: true,
+    confidence,
+    isUnclear: false,
+    clarityScore: readability.clarityScore,
+    cleanedOcrText: cleanedText,
+    ocrCorrections: correctionsApplied,
+    reasons: reasons.slice(0, 3),
     topContributors: contribs.slice(0, 6)
   };
 }
@@ -478,7 +609,8 @@ export async function trainImageClassifier(
     throw new Error('At least 4 labeled image samples are required to split and train the image unit.');
   }
 
-  const visLen = IMAGE_VISION_FEATURE_NAMES.length;
+  const clamped = clampTrainingHyperparams(params);
+  const visLen = UNIFIED_IMAGE_OCR_FEATURE_NAMES.length;
   const byClass: Record<EmailLabel, ImageTrainingSample[]> = {
     legitimate: [],
     spam: [],
@@ -486,7 +618,7 @@ export async function trainImageClassifier(
   };
   samples.forEach(s => {
     const lbl: EmailLabel = CLASSES.includes(s.label) ? s.label : 'spam';
-    byClass[lbl].push({ ...s, label: lbl });
+    byClass[lbl].push({ ...s, ocrText: cleanOcrText(s.ocrText).cleanedText, label: lbl });
   });
 
   const trainSamples: ImageTrainingSample[] = [];
@@ -499,7 +631,7 @@ export async function trainImageClassifier(
       trainSamples.push(shuffled[0]);
       return;
     }
-    const nTrain = Math.max(1, Math.min(shuffled.length - 1, Math.round(shuffled.length * params.trainSplitRatio)));
+    const nTrain = Math.max(1, Math.min(shuffled.length - 1, Math.round(shuffled.length * clamped.trainSplitRatio)));
     trainSamples.push(...shuffled.slice(0, nTrain));
     testSamples.push(...shuffled.slice(nTrain));
   });
@@ -509,7 +641,7 @@ export async function trainImageClassifier(
     if (moved) testSamples.push(moved);
   }
 
-  // OCR vocabulary from training split
+  // Unified OCR vocabulary from training split (same tokenizer + stopwords as Text Trainer)
   const docFreq = new Map<string, number>();
   for (const s of trainSamples) {
     const uniq = new Set(tokenizeOcrText(s.ocrText));
@@ -517,22 +649,22 @@ export async function trainImageClassifier(
   }
   const sortedVocab = Array.from(docFreq.entries())
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .slice(0, 220);
+    .slice(0, 400);
 
   const ocrVocabulary = sortedVocab.map(([tok]) => tok);
   const vocabMap = new Map<string, number>();
   ocrVocabulary.forEach((t, i) => vocabMap.set(t, i));
 
   const nTrain = trainSamples.length;
-  const idfSmooth = Math.max(0.5, 1 + params.smoothingLambda * 10);
+  const idfSmooth = Math.max(0.5, 1 + clamped.smoothingLambda * 10);
   const ocrIdf = sortedVocab.map(([, df]) => Math.log((nTrain + idfSmooth) / (df + idfSmooth)) + 1);
 
   const trainVecs = trainSamples.map(s => ({
-    ...vectorizeImageSample(s.extractedFeatures, s.ocrText, vocabMap, ocrIdf),
+    ...vectorizeImageSample(s.extractedFeatures, s.ocrText, vocabMap, ocrIdf, visLen),
     labelIdx: CLASSES.indexOf(s.label)
   }));
   const testVecs = testSamples.map(s => ({
-    ...vectorizeImageSample(s.extractedFeatures, s.ocrText, vocabMap, ocrIdf),
+    ...vectorizeImageSample(s.extractedFeatures, s.ocrText, vocabMap, ocrIdf, visLen),
     labelIdx: CLASSES.indexOf(s.label)
   }));
 
@@ -546,11 +678,12 @@ export async function trainImageClassifier(
 
   const classCounts = [0, 0, 0];
   trainVecs.forEach(v => classCounts[v.labelIdx]++);
-  const classWeights = classCounts.map(cnt => (cnt > 0 ? nTrain / (3 * cnt) : 1));
+  const activeClassCount = classCounts.filter(c => c > 0).length || 1;
+  const classWeights = classCounts.map(cnt => (cnt > 0 ? nTrain / (activeClassCount * cnt) : 0));
 
-  const totalEpochs = Math.max(10, Math.min(120, Math.round(params.epochs)));
-  const lr = Math.max(0.05, Math.min(2.0, params.learningRate));
-  const l2 = Math.max(0.0005, Math.min(0.2, params.smoothingLambda));
+  const totalEpochs = clamped.epochs;
+  const lr = clamped.learningRate;
+  const l2 = clamped.smoothingLambda;
   const history: EpochTelemetry[] = [];
 
   for (let epoch = 1; epoch <= totalEpochs; epoch++) {
@@ -566,7 +699,7 @@ export async function trainImageClassifier(
     for (const vec of trainVecs) {
       const probs = computeImageLogits(vec, weights, bias, visLen);
       const y = vec.labelIdx;
-      const sw = classWeights[y];
+      const sw = classWeights[y] || 1;
       const predIdx = probs[0] >= probs[1] && probs[0] >= probs[2] ? 0 : probs[1] >= probs[2] ? 1 : 2;
       if (predIdx === y) trainCorrect++;
 
@@ -587,7 +720,7 @@ export async function trainImageClassifier(
     }
 
     let regLoss = 0;
-    const stepLr = lr * (0.7 + 0.3 * Math.cos((Math.PI * (epoch - 1)) / totalEpochs));
+    const stepLr = lr * (0.65 + 0.35 * Math.cos((Math.PI * (epoch - 1)) / totalEpochs));
     const invN = 1 / Math.max(1, trainVecs.length);
 
     for (let c = 0; c < 3; c++) {
@@ -708,7 +841,7 @@ export async function trainImageClassifier(
   const recall = tp + fn > 0 ? tp / (tp + fn) : accuracy;
   const f1Score = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
 
-  const featureImportance = IMAGE_VISION_FEATURE_NAMES.map((feat, j) => ({
+  const featureImportance = UNIFIED_IMAGE_OCR_FEATURE_NAMES.slice(0, 8).map((feat, j) => ({
     feature: feat
       .replace(' Ratio', '')
       .replace(' Index', '')
@@ -746,7 +879,7 @@ export async function trainImageClassifier(
     modelType: 'vision-pixel-softmax-logreg',
     trainedAt: new Date().toISOString(),
     datasetSize: samples.length,
-    featureNames: [...IMAGE_VISION_FEATURE_NAMES],
+    featureNames: [...UNIFIED_IMAGE_OCR_FEATURE_NAMES],
     ocrVocabulary,
     ocrIdf,
     weights,

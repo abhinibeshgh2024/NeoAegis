@@ -21,6 +21,8 @@ import {
   predictImageWithModel
 } from './src/lib/imageVisionEngine';
 import {
+  cleanOcrText,
+  extractTextWithLocalOcr,
   loadUserActiveInspectorImage,
   saveUserActiveInspectorImage,
   syncUserWorkspaceToBackend
@@ -53,12 +55,15 @@ export default function ImageAnalyzer({
     initialPersisted?.sample || null
   );
   const [ocrDraft, setOcrDraft] = useState(initialPersisted?.ocrDraft || '');
+  const [ocrConfidence, setOcrConfidence] = useState<number | undefined>(undefined);
   const [prediction, setPrediction] = useState<ImagePredictionResult | null>(() =>
     initialPersisted?.sample
       ? predictImageWithModel(
           initialPersisted.sample.extractedFeatures,
           initialPersisted.ocrDraft || '',
-          activeModel?.imageUnit
+          activeModel?.imageUnit,
+          undefined,
+          activeModel
         )
       : null
   );
@@ -94,22 +99,25 @@ export default function ImageAnalyzer({
       if (saved?.sample) {
         setActiveSample(saved.sample);
         setOcrDraft(saved.ocrDraft || '');
+        setOcrConfidence(undefined);
         setFeedbackLabel(saved.feedbackLabel || saved.sample.label);
         setPrediction(
-          predictImageWithModel(saved.sample.extractedFeatures, saved.ocrDraft || '', activeModel?.imageUnit)
+          predictImageWithModel(saved.sample.extractedFeatures, saved.ocrDraft || '', activeModel?.imageUnit, undefined, activeModel)
         );
       } else {
         setActiveSample(null);
         setOcrDraft('');
+        setOcrConfidence(undefined);
         setPrediction(null);
       }
       setActionBanner(null);
     } else if (!activeSample && saved?.sample) {
       setActiveSample(saved.sample);
       setOcrDraft(saved.ocrDraft || '');
+      setOcrConfidence(undefined);
       setFeedbackLabel(saved.feedbackLabel || saved.sample.label);
       setPrediction(
-        predictImageWithModel(saved.sample.extractedFeatures, saved.ocrDraft || '', activeModel?.imageUnit)
+        predictImageWithModel(saved.sample.extractedFeatures, saved.ocrDraft || '', activeModel?.imageUnit, undefined, activeModel)
       );
     }
   }, [currentUserUid, syncTick]);
@@ -118,7 +126,7 @@ export default function ImageAnalyzer({
   useEffect(() => {
     if (!activeSample) return;
     setPrediction(
-      predictImageWithModel(activeSample.extractedFeatures, ocrDraft, activeModel?.imageUnit)
+      predictImageWithModel(activeSample.extractedFeatures, ocrDraft, activeModel?.imageUnit, ocrConfidence, activeModel)
     );
   }, [modelVersion, activeModel]);
 
@@ -136,7 +144,7 @@ export default function ImageAnalyzer({
     });
   };
 
-  // Real client-side Canvas pixel & edge extraction for uploaded image files
+  // Real client-side Canvas pixel & local OCR extraction for uploaded image files
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -147,11 +155,15 @@ export default function ImageAnalyzer({
     reader.onload = async () => {
       try {
         const urlStr = String(reader.result || '');
-        const analyzed = await extractImageTelemetryFromSource(urlStr, '', file.size);
+        const ocrRes = await extractTextWithLocalOcr(urlStr);
+        const extractedText = ocrRes.cleanedText || ocrRes.rawText;
+        const analyzed = await extractImageTelemetryFromSource(urlStr, extractedText, file.size);
         const initialPred = predictImageWithModel(
           analyzed.extractedFeatures,
-          '',
-          activeModel?.imageUnit
+          extractedText,
+          activeModel?.imageUnit,
+          ocrRes.ocrConfidence,
+          activeModel
         );
 
         const uploadedSample: ImageTrainingSample = {
@@ -160,7 +172,7 @@ export default function ImageAnalyzer({
           dataUrl: urlStr,
           width: analyzed.width,
           height: analyzed.height,
-          ocrText: '',
+          ocrText: extractedText,
           label: initialPred.predictedLabel,
           source: 'inspector',
           extractedFeatures: analyzed.extractedFeatures,
@@ -168,12 +180,19 @@ export default function ImageAnalyzer({
         };
 
         setActiveSample(uploadedSample);
-        setOcrDraft('');
+        setOcrDraft(extractedText);
+        setOcrConfidence(ocrRes.ocrConfidence);
         setFeedbackLabel(initialPred.predictedLabel);
         setPrediction(initialPred);
-        await persistInspectorState(uploadedSample, '', initialPred.predictedLabel);
-        onRecordImageAssessment?.(uploadedSample);
-        setActionBanner(`Analyzed "${file.name}" and saved to your isolated workspace.`);
+        await persistInspectorState(uploadedSample, extractedText, initialPred.predictedLabel);
+        if (!initialPred.isUnclear) {
+          onRecordImageAssessment?.(uploadedSample);
+        }
+        setActionBanner(
+          initialPred.isUnclear
+            ? `Uploaded "${file.name}". ${initialPred.unclearReason}`
+            : `Extracted OCR text & analyzed "${file.name}" as ${initialPred.predictedLabel.toUpperCase()} (${initialPred.confidence}% confidence).`
+        );
       } catch (err) {
         setActionBanner(err instanceof Error ? err.message : 'Unable to parse uploaded image pixels.');
       } finally {
@@ -189,23 +208,37 @@ export default function ImageAnalyzer({
     if (!activeSample) return;
     setAnalyzing(true);
     try {
+      const { cleanedText } = cleanOcrText(ocrDraft);
+      const effectiveText = cleanedText || ocrDraft;
+      if (effectiveText !== ocrDraft) {
+        setOcrDraft(effectiveText);
+      }
+      setOcrConfidence(undefined);
       const updated = await extractImageTelemetryFromSource(
         activeSample.dataUrl,
-        ocrDraft,
+        effectiveText,
         activeSample.telemetry.fileSizeKb * 1024
       );
-      const nextPred = predictImageWithModel(updated.extractedFeatures, ocrDraft, activeModel?.imageUnit);
+      const nextPred = predictImageWithModel(
+        updated.extractedFeatures,
+        effectiveText,
+        activeModel?.imageUnit,
+        undefined,
+        activeModel
+      );
       const refreshedSample: ImageTrainingSample = {
         ...activeSample,
-        ocrText: ocrDraft,
+        ocrText: effectiveText,
         label: feedbackLabel,
         extractedFeatures: updated.extractedFeatures,
         telemetry: updated.telemetry
       };
       setActiveSample(refreshedSample);
       setPrediction(nextPred);
-      await persistInspectorState(refreshedSample, ocrDraft, feedbackLabel);
-      onRecordImageAssessment?.(refreshedSample);
+      await persistInspectorState(refreshedSample, effectiveText, feedbackLabel);
+      if (!nextPred.isUnclear) {
+        onRecordImageAssessment?.(refreshedSample);
+      }
     } finally {
       setAnalyzing(false);
     }
@@ -418,49 +451,88 @@ export default function ImageAnalyzer({
             {prediction && (
               <span
                 className={`px-3 py-1 text-xs font-mono rounded-full font-semibold ${
-                  prediction.spamScore >= 50
+                  prediction.isUnclear
+                    ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                    : prediction.predictedLabel === 'phishing'
                     ? 'bg-red-50 text-red-700 border border-red-200'
+                    : prediction.predictedLabel === 'spam'
+                    ? 'bg-amber-50 text-amber-700 border border-amber-200'
                     : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                 }`}
               >
-                Threat Score: {prediction.spamScore}% ({prediction.predictedLabel.toUpperCase()})
+                {prediction.isUnclear
+                  ? 'TEXT UNCLEAR'
+                  : `${prediction.predictedLabel.toUpperCase()} · ${prediction.confidence ?? Math.round((prediction.probabilities[prediction.predictedLabel] || 0) * 100)}% Confidence`}
               </span>
             )}
           </div>
 
-          {/* Active Visual ML Engine Inference Box */}
+          {/* Active Visual + OCR ML Engine Inference Box */}
           {prediction && (
             <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-slate-600">
-                  Visual Engine:{' '}
+                  OCR + Vision Engine:{' '}
                   <strong className={prediction.isCustomModel ? 'text-emerald-700' : 'text-indigo-700'}>
                     {prediction.isCustomModel
-                      ? `Trained Local Image Unit (${activeModel?.imageUnit?.datasetSize || 0} samples · ${Math.round((activeModel?.imageUnit?.evaluation.accuracy || 0) * 100)}% Test Acc)`
-                      : 'Baseline Pixel Heuristics (Train in Trainer → Image Unit)'}
+                      ? `Trained Image + OCR Model (${activeModel?.imageUnit?.datasetSize || activeModel?.datasetSize || 0} samples)`
+                      : 'Unified Baseline OCR + Pixel Rules'}
                   </strong>
                 </span>
-                <span className="font-mono text-[11px] font-semibold text-slate-800 uppercase">
-                  Phishing: {prediction.phishingLikelihood}%
-                </span>
+                {prediction.clarityScore !== undefined && (
+                  <span className="font-mono text-[11px] text-slate-600">
+                    Text Clarity: <strong>{prediction.clarityScore}%</strong>
+                  </span>
+                )}
               </div>
 
-              <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
-                <div className="bg-slate-50 border border-slate-200 p-2 rounded-lg text-center">
-                  <span className="text-slate-500 block">Legitimate</span>
-                  <strong className="text-emerald-700">{(prediction.probabilities.legitimate * 100).toFixed(1)}%</strong>
+              {prediction.isUnclear ? (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 space-y-1">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>Unclear Text — Unable to Classify</span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed">
+                    {prediction.unclearReason || 'OCR text was empty or too messy to read clearly. Upload a clearer image or enter the visible text below and click Re-score.'}
+                  </p>
                 </div>
-                <div className="bg-slate-50 border border-slate-200 p-2 rounded-lg text-center">
-                  <span className="text-slate-500 block">Spam</span>
-                  <strong className="text-amber-700">{(prediction.probabilities.spam * 100).toFixed(1)}%</strong>
-                </div>
-                <div className="bg-slate-50 border border-slate-200 p-2 rounded-lg text-center">
-                  <span className="text-slate-500 block">Phishing</span>
-                  <strong className="text-red-700">{(prediction.probabilities.phishing * 100).toFixed(1)}%</strong>
-                </div>
-              </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                    <div className="bg-slate-50 border border-slate-200 p-2 rounded-lg text-center">
+                      <span className="text-slate-500 block">Legitimate</span>
+                      <strong className="text-emerald-700">{(prediction.probabilities.legitimate * 100).toFixed(1)}%</strong>
+                    </div>
+                    <div className="bg-slate-50 border border-slate-200 p-2 rounded-lg text-center">
+                      <span className="text-slate-500 block">Spam</span>
+                      <strong className="text-amber-700">{(prediction.probabilities.spam * 100).toFixed(1)}%</strong>
+                    </div>
+                    <div className="bg-slate-50 border border-slate-200 p-2 rounded-lg text-center">
+                      <span className="text-slate-500 block">Phishing</span>
+                      <strong className="text-red-700">{(prediction.probabilities.phishing * 100).toFixed(1)}%</strong>
+                    </div>
+                  </div>
 
-              {prediction.topContributors.length > 0 && (
+                  {prediction.reasons && prediction.reasons.length > 0 && (
+                    <div className="pt-2 border-t border-slate-100 space-y-1">
+                      <span className="text-[11px] font-medium text-slate-700 block">Reasons:</span>
+                      <ul className="list-disc list-inside space-y-0.5 text-[11px] text-slate-600">
+                        {prediction.reasons.map((r, i) => (
+                          <li key={i}>{r}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {prediction.ocrCorrections && prediction.ocrCorrections.length > 0 && (
+                    <div className="text-[11px] text-indigo-700 bg-indigo-50 border border-indigo-100 px-2.5 py-1.5 rounded-lg">
+                      Cleaned OCR typos: {prediction.ocrCorrections.join(', ')}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {!prediction.isUnclear && prediction.topContributors.length > 0 && (
                 <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono text-slate-600">
                   <span className="text-slate-400 font-sans">Top Signal Drivers:</span>
                   {prediction.topContributors.slice(0, 4).map(c => (

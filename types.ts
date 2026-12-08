@@ -242,6 +242,13 @@ export interface ImagePredictionResult {
   phishingLikelihood: number;
   isCustomModel: boolean;
   topContributors: { feature: string; contribution: number }[];
+  confidence?: number;
+  reasons?: string[];
+  isUnclear?: boolean;
+  clarityScore?: number;
+  unclearReason?: string;
+  cleanedOcrText?: string;
+  ocrCorrections?: string[];
 }
 
 export interface TrainedModelArtifact {
@@ -282,4 +289,6 @@ export interface LocalPredictionResult {
   phishingLikelihood: number;
   isCustomModel: boolean;
   topContributors: { feature: string; contribution: number }[];
+  confidence?: number;
+  reasons?: string[];
 }
