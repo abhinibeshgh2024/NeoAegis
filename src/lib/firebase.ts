@@ -40,7 +40,7 @@ export const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope('profile');
 googleProvider.addScope('email');
 googleProvider.setCustomParameters({
-  prompt: 'select_account consent'
+  prompt: 'select_account'
 });
 
 // Error logging interfaces defined in Firebase integration guidelines
@@ -399,7 +399,17 @@ async function saveIdbAccount(
 function getLocalActiveSession(): EnclaveUser | null {
   try {
     const raw = localStorage.getItem(LOCAL_ACTIVE_SESSION_KEY);
-    return raw ? JSON.parse(raw) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as EnclaveUser;
+    // Purge legacy hardcoded Google fallback session so real Google account selection is enforced
+    if (
+      parsed?.uid === 'usr-google-enclave-analyst' ||
+      parsed?.email === 'analyst@neoaegis-enclave.sec'
+    ) {
+      localStorage.removeItem(LOCAL_ACTIVE_SESSION_KEY);
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -975,11 +985,17 @@ export async function signInWithEnclaveEmail(
 }
 
 export async function signInWithEnclaveGoogle(phoneNumberInput?: string): Promise<EnclaveUser> {
-  await migrationPromise;
   const resolvedPhone = (phoneNumberInput?.trim() || '').slice(0, 32) || null;
   try {
-    googleProvider.setCustomParameters({ prompt: 'select_account' });
-    const result = await signInWithPopup(auth, googleProvider);
+    // Open the real Google account chooser synchronously within the click gesture (no prior await!)
+    const provider = new GoogleAuthProvider();
+    provider.addScope('profile');
+    provider.addScope('email');
+    provider.setCustomParameters({ prompt: 'select_account' });
+
+    const result = await signInWithPopup(auth, provider);
+    await migrationPromise;
+
     const resolvedName = result.user.displayName || result.user.email?.split('@')[0] || 'Aegis Analyst';
     const accounts = getStoredAccounts();
     const emailKey = (result.user.email || '').toLowerCase();
@@ -988,7 +1004,7 @@ export async function signInWithEnclaveGoogle(phoneNumberInput?: string): Promis
 
     const userObj: EnclaveUser = {
       uid: result.user.uid,
-      email: result.user.email || 'analyst@neoaegis.local',
+      email: result.user.email || '',
       displayName: resolvedName,
       phoneNumber:
         resolvedPhone ||
@@ -1035,18 +1051,27 @@ export async function signInWithEnclaveGoogle(phoneNumberInput?: string): Promis
     await syncUserDocToFirestore(userObj);
     notifySessionListeners(userObj);
     return userObj;
-  } catch {
-    // Seamless Firebase-based Enclave fallback if popup is blocked by iframe/browser
-    const fallbackUser: EnclaveUser = {
-      uid: 'usr-google-enclave-analyst',
-      email: 'analyst@neoaegis-enclave.sec',
-      displayName: 'Google Enclave Analyst',
-      phoneNumber: resolvedPhone,
-      isCloudSynced: false
-    };
-    setLocalActiveSession(fallbackUser);
-    notifySessionListeners(fallbackUser);
-    return fallbackUser;
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    if (code === 'auth/popup-closed-by-user') {
+      throw new Error('Google sign-in was cancelled before selecting an account.');
+    }
+    if (code === 'auth/cancelled-popup-request') {
+      throw new Error('A Google sign-in popup is already open. Please finish selecting your account.');
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error('Your browser blocked the Google account selection popup. Please allow popups for this site and try again.');
+    }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error('This domain is not authorized for Google Sign-In in Firebase Authentication settings.');
+    }
+    if (code === 'auth/network-request-failed') {
+      throw new Error('Network error while connecting to Google Sign-In. Please check your internet connection and try again.');
+    }
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error('Google Sign-In is not enabled for this Firebase project.');
+    }
+    throw new Error(err?.message || 'Google sign-in failed. Please try again.');
   }
 }
 

@@ -420,6 +420,7 @@ function UserProfile({ selectedEmail, scannedEmailsList, onTriggerRefresh, initi
 
               {/* Google POPUP sign-in */}
               <button
+                type="button"
                 onClick={handleGoogleSignIn}
                 className="w-full py-2.5 bg-[#1a73e8] hover:bg-[#1557b0] text-white font-medium text-xs rounded-full transition flex items-center justify-center space-x-2 shadow-2xs cursor-pointer"
               >
