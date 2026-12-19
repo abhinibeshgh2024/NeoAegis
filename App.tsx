@@ -8,7 +8,7 @@ import {
   LayoutDashboard, Mail, Image, FileSpreadsheet, BrainCircuit, Bot, Gauge,
   ShieldCheck, Activity, Sparkles, Clock, AlertTriangle, 
   Settings, Shield, ChevronRight, CheckCircle2, XCircle, User, LogIn, UserPlus, LogOut, Lock, X,
-  Menu, Info, Database, Phone, Moon, Sun, Calendar
+  Menu, Info, Database, Phone, Moon, Sun, Calendar, FileDown
 } from 'lucide-react';
 import { 
   EnclaveUser,
@@ -127,7 +127,21 @@ export default function App() {
   const [headerDisplayName, setHeaderDisplayName] = useState('');
   const [headerAuthError, setHeaderAuthError] = useState('');
   const [headerAuthBusy, setHeaderAuthBusy] = useState(false);
+  const [evalPdfBusy, setEvalPdfBusy] = useState(false);
   const authDropdownRef = useRef<HTMLDivElement>(null);
+
+  const handleDownloadEvaluationPdf = useCallback(async () => {
+    if (evalPdfBusy) return;
+    setEvalPdfBusy(true);
+    try {
+      const mod = await import('./src/lib/evaluationPdf');
+      mod.downloadEvaluationDocumentPdf();
+    } catch (err) {
+      console.error('Failed to generate Evaluation Document PDF:', err);
+    } finally {
+      setEvalPdfBusy(false);
+    }
+  }, [evalPdfBusy]);
 
   const selectedHeaderCountry =
     COUNTRY_DIAL_CODES.find(c => c.code === headerCountryCode) || COUNTRY_DIAL_CODES[0];
@@ -905,6 +919,18 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={handleDownloadEvaluationPdf}
+                disabled={evalPdfBusy}
+                id="gateway-eval-pdf-btn"
+                className="px-3.5 sm:px-4 py-2 bg-[#1a73e8] hover:bg-[#1557b0] disabled:opacity-60 text-white border border-[#1a73e8] rounded-full text-xs font-medium transition flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                title="Download Fixed Overall Performance Evaluation PDF (8 Pages)"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span>{evalPdfBusy ? 'Generating PDF...' : 'Evaluation Document'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowGatewayAbout(prev => !prev)}
                 className="px-4 py-2 bg-[#f8f9fa] hover:bg-[#e8f0fe] text-[#1a73e8] border border-[#dadce0] rounded-full text-xs font-medium transition flex items-center gap-1.5 cursor-pointer"
               >
@@ -1004,6 +1030,32 @@ export default function App() {
                       align="right"
                     />
                   </div>
+                </div>
+
+                {/* Fixed Overall Performance Evaluation PDF Card */}
+                <div className="bg-white border border-[#dadce0] rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-[#e8f0fe] text-[#1a73e8] flex items-center justify-center shrink-0">
+                      <FileDown className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-medium text-[#202124]">
+                        Evaluation Document
+                      </h3>
+                      <p className="text-xs text-[#5f6368] mt-0.5 leading-relaxed">
+                        Fixed 8-page overall benchmark PDF featuring confusion matrices, ROC/PR curves, 20 test cases, tables, scalability charts &amp; security audit.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadEvaluationPdf}
+                    disabled={evalPdfBusy}
+                    className="px-4 py-2.5 bg-[#1a73e8] hover:bg-[#1557b0] disabled:opacity-60 text-white text-xs font-medium rounded-full transition flex items-center justify-center gap-1.5 shrink-0 cursor-pointer shadow-2xs"
+                  >
+                    <FileDown className="w-3.5 h-3.5" />
+                    <span>{evalPdfBusy ? 'Generating...' : 'Download PDF'}</span>
+                  </button>
                 </div>
               </div>
 
